@@ -1,4 +1,5 @@
-//! Local API-key storage: `~/.summer/auth.json`, user-tier only.
+//! Local API-key storage, user-tier only: the OS keychain where one is
+//! reachable, `~/.summer/auth.json` where none is.
 //!
 //! Never merged from a project file, unlike [`crate::config`]'s two-layer
 //! shape: this is secrets, not preferences, and a cloned repo has no business
@@ -7,6 +8,7 @@
 use std::error::Error;
 use std::path::Path;
 
+use keyring::Entry;
 use provider::{Auth, AuthKind, PROFILES, ProviderId, ProviderProfile};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -19,9 +21,27 @@ use crate::policy;
 
 const AUTH_FILE: &str = "auth.json";
 
+/// The keychain service every credential is filed under, one account per
+/// provider id.
+const KEYCHAIN_SERVICE: &str = "summer-code";
+
+/// Set to [`KEYCHAIN_OFF`] to skip the keychain and use only the file: for
+/// tests, which must not read a developer's real keys, and for headless boxes
+/// whose session bus has no Secret Service behind it to answer.
+pub(crate) const KEYCHAIN_ENV: &str = "SUMMER_KEYCHAIN";
+pub(crate) const KEYCHAIN_OFF: &str = "off";
+
 // ========================================================================
 // Data Structures
 // ========================================================================
+
+/// Where [`store`] put a credential, so `/login` can say so: a fallback to
+/// the plaintext file is something the user should know happened.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StoredIn {
+    File,
+    Keychain,
+}
 
 /// The file's shape: one optional token per known provider. Plain `String`,
 /// not [`SecretString`] — the wrapper only earns its keep once something
@@ -85,16 +105,42 @@ impl Store {
             ProviderId::ZAiCn => self.zai_cn = Some(token),
         }
     }
+
+    fn take(&mut self, id: ProviderId) -> Option<String> {
+        match id {
+            ProviderId::Anthropic => self.anthropic.take(),
+            ProviderId::Gemini => self.gemini.take(),
+            ProviderId::GithubCopilot => self.github_copilot.take(),
+            ProviderId::Local => self.local.take(),
+            ProviderId::OpenAi => self.openai.take(),
+            ProviderId::ZAi => self.zai.take(),
+            ProviderId::ZAiCn => self.zai_cn.take(),
+        }
+    }
+}
+
+// ========================================================================
+// StoredIn Implementations
+// ========================================================================
+
+impl StoredIn {
+    /// Where the credential went, as the end of a `/login` confirmation.
+    pub fn describe(self) -> &'static str {
+        match self {
+            StoredIn::File => "in ~/.summer/auth.json (no OS keychain was reachable)",
+            StoredIn::Keychain => "in the OS keychain",
+        }
+    }
 }
 
 // ========================================================================
 // Functions
 // ========================================================================
 
-/// The credential for `id`, from the stored file first, then that provider's
-/// own environment variables. A stored token wins on purpose: `/login` is a
-/// later, explicit choice, and should not be shadowed by a variable set for
-/// an unrelated reason in the same shell.
+/// The credential for `id`, from the keychain, then the stored file, then that
+/// provider's own environment variables. A stored token wins on purpose:
+/// `/login` is a later, explicit choice, and should not be shadowed by a
+/// variable set for an unrelated reason in the same shell.
 pub fn credential_for(id: ProviderId) -> Result<Option<Auth>, Box<dyn Error>> {
     let profile = id.profile();
     let store = read_store()?;
@@ -103,17 +149,22 @@ pub fn credential_for(id: ProviderId) -> Result<Option<Auth>, Box<dyn Error>> {
         .first()
         .expect("every registry profile defines at least one env var")
         .kind;
-    Ok(resolve(store.get(id), profile.credential_from_env(), kind))
+    let from_keychain = keychain_get(id);
+    let stored = from_keychain.as_deref().or(store.get(id));
+    Ok(resolve(stored, profile.credential_from_env(), kind))
 }
 
-/// Every profile with a credential available right now, from the store or its
-/// own environment variables: the providers `/model` can switch to.
+/// Every profile with a credential available right now, from the keychain,
+/// the file, or its own environment variables: the providers `/model` can
+/// switch to.
 pub fn configured_profiles() -> Result<Vec<&'static ProviderProfile>, Box<dyn Error>> {
     let store = read_store()?;
     Ok(PROFILES
         .iter()
         .filter(|profile| {
-            store.get(profile.id).is_some() || profile.credential_from_env().is_some()
+            store.get(profile.id).is_some()
+                || profile.credential_from_env().is_some()
+                || keychain_get(profile.id).is_some()
         })
         .collect())
 }
@@ -180,19 +231,53 @@ pub fn parse_login(
     Ok((id, token.to_string()))
 }
 
-/// Write `token` for `id` into the credential file, creating `~/.summer` if it
-/// does not exist yet. Overwrites any prior entry for the same provider.
-pub fn store(id: ProviderId, token: String) -> Result<(), Box<dyn Error>> {
-    let Some(dir) = policy::config_dir() else {
-        return Err("no home directory: cannot find ~/.summer to store a credential in".into());
-    };
-    std::fs::create_dir_all(&dir)?;
+/// Save `token` for `id`, overwriting any prior entry for the same provider:
+/// into the keychain when one answers, else into the credential file.
+///
+/// A keychain save also drops the provider's plaintext copy from the file, so
+/// moving a key into the keychain does not leave it readable on disk.
+pub fn store(id: ProviderId, token: String) -> Result<StoredIn, Box<dyn Error>> {
     let mut file = read_store()?;
-    file.set(id, token);
-    let path = dir.join(AUTH_FILE);
-    std::fs::write(&path, serde_json::to_string_pretty(&file)?)?;
-    restrict_permissions(&path);
-    Ok(())
+    match keychain_set(id, &token) {
+        Ok(()) => {
+            if file.take(id).is_some() {
+                write_store(&file)?;
+            }
+            Ok(StoredIn::Keychain)
+        }
+        Err(error) => {
+            tracing::debug!(%error, "keychain unavailable, storing the credential in the file");
+            file.set(id, token);
+            write_store(&file)?;
+            Ok(StoredIn::File)
+        }
+    }
+}
+
+/// The keychain's entry for `id`, or `None` when it has none, is switched off,
+/// or cannot be reached: an unreachable keychain falls through to the file and
+/// the environment rather than failing the session.
+fn keychain_get(id: ProviderId) -> Option<String> {
+    let entry = keychain_entry(id).ok()?;
+    match entry.get_password() {
+        Ok(token) => Some(token),
+        Err(keyring::Error::NoEntry) => None,
+        Err(error) => {
+            tracing::debug!(%error, provider = id.as_str(), "keychain read failed");
+            None
+        }
+    }
+}
+
+fn keychain_set(id: ProviderId, token: &str) -> keyring::Result<()> {
+    keychain_entry(id)?.set_password(token)
+}
+
+fn keychain_entry(id: ProviderId) -> keyring::Result<Entry> {
+    if std::env::var(KEYCHAIN_ENV).is_ok_and(|value| value == KEYCHAIN_OFF) {
+        return Err(keyring::Error::NoDefaultStore);
+    }
+    Entry::new(KEYCHAIN_SERVICE, id.as_str())
 }
 
 /// Store entry wins over an environment credential: pure so the priority
@@ -214,6 +299,18 @@ fn read_store() -> Result<Store, Box<dyn Error>> {
             .map_err(|error| format!("{}: {error}", path.display()).into()),
         None => Ok(Store::default()),
     }
+}
+
+/// Write the credential file, creating `~/.summer` if it does not exist yet.
+fn write_store(file: &Store) -> Result<(), Box<dyn Error>> {
+    let Some(dir) = policy::config_dir() else {
+        return Err("no home directory: cannot find ~/.summer to store a credential in".into());
+    };
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(AUTH_FILE);
+    std::fs::write(&path, serde_json::to_string_pretty(file)?)?;
+    restrict_permissions(&path);
+    Ok(())
 }
 
 /// Best-effort: Unix gets real file-mode bits, Windows has no direct

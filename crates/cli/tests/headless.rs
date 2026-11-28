@@ -43,6 +43,11 @@ const CREDENTIAL_VARS: &[&str] = &[
 /// set on every platform rather than one per `cfg`.
 const HOME_VARS: &[&str] = &["HOME", "USERPROFILE"];
 
+/// Keeps the child off the OS keychain, which a temporary `HOME` does not
+/// isolate: a developer's stored key would otherwise reach the test run.
+const KEYCHAIN_ENV: &str = "SUMMER_KEYCHAIN";
+const KEYCHAIN_OFF: &str = "off";
+
 /// What a usage error costs, which is nothing: arguments are parsed before the
 /// journal is opened, so a mistyped flag must not leave a directory behind.
 const SUMMER_DIR: &str = ".summer";
@@ -66,6 +71,7 @@ fn summer(home: &TempDir, work: &TempDir) -> Command {
     for var in HOME_VARS {
         command.env(var, home.path());
     }
+    command.env(KEYCHAIN_ENV, KEYCHAIN_OFF);
     // Null, because a `-p` with no argument reads the prompt from stdin: an
     // inherited stdin would make that test wait on the terminal running it.
     command.stdin(Stdio::null());

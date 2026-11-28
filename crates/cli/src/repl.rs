@@ -318,9 +318,10 @@ async fn run_device_flow_login(
     let message = match outcome {
         Ok(PollOutcome::Authorized { github_token }) => {
             match credentials::store(id, github_token.expose_secret().to_string()) {
-                Ok(()) => format!(
-                    "stored a credential for {}. Restart the session for it to take effect.",
-                    id.profile().label
+                Ok(stored) => format!(
+                    "stored a credential for {} {}. Restart the session for it to take effect.",
+                    id.profile().label,
+                    stored.describe()
                 ),
                 Err(error) => format!("could not store credential: {error}"),
             }
@@ -358,9 +359,10 @@ fn login(provider: Option<&str>, token: Option<&str>) -> String {
         Err(message) => return message,
     };
     match credentials::store(id, token) {
-        Ok(()) => format!(
-            "stored a credential for {}. Restart the session for it to take effect.",
-            id.profile().label
+        Ok(stored) => format!(
+            "stored a credential for {} {}. Restart the session for it to take effect.",
+            id.profile().label,
+            stored.describe()
         ),
         Err(error) => format!("could not store credential: {error}"),
     }
@@ -767,8 +769,8 @@ mod tests {
         // `/login zai` with no token must not dead-end on the usage error:
         // the loop asks the console for the key (hidden echo on a real TTY;
         // the next scripted line here), and the answer is stored like a
-        // pasted token would be. HOME is swapped for a temp dir so the test
-        // writes no real credential file.
+        // pasted token would be. HOME is swapped for a temp dir and the
+        // keychain switched off, so the test writes no real credential.
         let root = std::env::temp_dir().join(format!("summer-login-{}", std::process::id()));
         std::fs::create_dir_all(&root).expect("root");
         let home = root.join("home");
@@ -779,6 +781,7 @@ mod tests {
         let original_home = std::env::var("HOME").ok();
         unsafe {
             std::env::set_var("HOME", &home);
+            std::env::set_var(credentials::KEYCHAIN_ENV, credentials::KEYCHAIN_OFF);
         }
 
         let console = Scripted::new(&["/login zai", "glm-test"]);
@@ -818,6 +821,7 @@ mod tests {
                 Some(home) => std::env::set_var("HOME", home),
                 None => std::env::remove_var("HOME"),
             }
+            std::env::remove_var(credentials::KEYCHAIN_ENV);
         }
         result.expect("the loop runs to end of input");
 

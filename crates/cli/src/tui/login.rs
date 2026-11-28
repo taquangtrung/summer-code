@@ -54,12 +54,16 @@ fn store_credential(
     token: String,
 ) -> Option<&'static ProviderProfile> {
     match credentials::store(id, token) {
-        Ok(()) => {
+        Ok(stored) => {
             if id == ProviderId::GithubCopilot {
                 state.cached_copilot_models = None;
                 credentials::clear_cached_models();
             }
-            state.notify(format!("logged in to {}.", id.profile().label));
+            state.notify(format!(
+                "logged in to {}, key saved {}.",
+                id.profile().label,
+                stored.describe()
+            ));
             Some(id.profile())
         }
         Err(error) => {
@@ -240,9 +244,12 @@ async fn run_device_flow_login_inner(
                 // provider (see [`crate::tui::picker::switch_provider`]), so landing on the model
                 // list now takes effect immediately -- no restart, unlike the
                 // plain REPL path which has no live engine swap.
-                Ok(()) => {
-                    cx.state
-                        .notify(format!("logged in to {}.", id.profile().label));
+                Ok(stored) => {
+                    cx.state.notify(format!(
+                        "logged in to {}, key saved {}.",
+                        id.profile().label,
+                        stored.describe()
+                    ));
                     open_model_picker_for(&mut cx.picker(), id.profile()).await?;
                 }
                 Err(error) => cx

@@ -85,6 +85,10 @@ globset = "0.4"
 # reference is a tool schema fetching from the network at validation time. Tool
 # schemas are local and small; the resolver is not wanted here.
 jsonschema = { version = "0.18", default-features = false }
+# The OS keychain for `/login` credentials. Its default `v1` feature reaches the
+# Linux Secret Service over zbus, which is pure Rust, so the static musl build
+# needs no libdbus.
+keyring = "4.2"
 # `openat2` and `O_NONBLOCK` in the broker.
 libc = "0.2"
 tempfile = "3"

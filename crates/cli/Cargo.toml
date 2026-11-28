@@ -21,6 +21,7 @@ globset = { workspace = true }
 async-trait = { workspace = true }
 engine = { workspace = true }
 journal = { workspace = true }
+keyring = { workspace = true }
 provider = { workspace = true }
 sandbox = { workspace = true }
 tools = { workspace = true }
