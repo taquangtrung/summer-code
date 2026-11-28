@@ -380,11 +380,11 @@ fn an_empty_session_opens_on_the_welcome_screen_and_leaves_it_on_the_first_messa
     let mut state = crate::tui::state::TuiState::new(status());
     let screen = render(&mut state);
     assert!(screen.contains("summer-code"), "{screen}");
-    assert!(screen.contains("run a shell command"), "the tips: {screen}");
+    assert!(screen.contains("? shortcuts"), "the hints: {screen}");
 
     state.transcript.push(Item::User("hello".into()));
     let screen = render(&mut state);
-    assert!(!screen.contains("run a shell command"), "{screen}");
+    assert!(!screen.contains("? shortcuts"), "{screen}");
 }
 
 #[test]
@@ -439,7 +439,7 @@ fn a_scrolled_back_view_stays_put_as_output_arrives_and_says_so() {
 }
 
 #[test]
-fn the_welcome_tips_sit_directly_above_the_prompt() {
+fn the_welcome_banner_sits_at_the_top_and_leaves_the_rows_above_the_prompt_empty() {
     let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
     let mut state = crate::tui::state::TuiState::new(status());
     terminal
@@ -451,13 +451,17 @@ fn the_welcome_tips_sit_directly_above_the_prompt() {
         .chunks(usize::from(buf.area.width))
         .map(|row| row.iter().map(|cell| cell.symbol()).collect())
         .collect();
-    let last_tip = rows
-        .iter()
-        .position(|r| r.contains("edit in $EDITOR"))
-        .expect("the second row of tips");
     assert!(
-        rows[last_tip + 1].contains('─'),
-        "the input box's top rule follows the tips: {rows:?}"
+        rows[0].contains("summer-code"),
+        "the banner is on top: {rows:?}"
+    );
+    let rule = rows
+        .iter()
+        .position(|r| r.contains('─'))
+        .expect("the input box's top rule");
+    assert!(
+        rows[rule - 1].trim().is_empty(),
+        "nothing crowds the prompt: {rows:?}"
     );
 }
 

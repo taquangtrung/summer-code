@@ -63,22 +63,9 @@ const CONTEXT_WARNING_PERCENT: u64 = 80;
 
 const PERCENT: u64 = 100;
 
-/// The keys the welcome screen names, two rows of four: the ones a first
-/// session needs, not the cheat sheet `?` shows.
-const WELCOME_TIPS: &[&[(&str, &str)]] = &[
-    &[
-        ("/help", "commands"),
-        ("?", "shortcuts"),
-        ("@", "attach a file"),
-        ("!", "run a shell command"),
-    ],
-    &[
-        ("Shift+Tab", "mode"),
-        ("Ctrl+R", "history"),
-        ("Ctrl+O", "details"),
-        ("Ctrl+G", "edit in $EDITOR"),
-    ],
-];
+/// The two pointers the welcome banner ends with. Every other key lives in the
+/// `?` cheat sheet: a wall of tips above the prompt read as clutter.
+const WELCOME_HINTS: &[(&str, &str)] = &[("/help", "commands"), ("?", "shortcuts")];
 
 /// The tool whose results are diffs, and which the transcript shows unfolded.
 pub(crate) const EDIT_TOOL: &str = "edit";
@@ -1066,13 +1053,20 @@ fn context_warning(state: &TuiState) -> Option<Line<'static>> {
 }
 
 /// The first screen of a session, before anything has been said: what this
-/// is, where it is pointed, and the handful of keys worth knowing, the way
-/// Claude Code and Pi open, so nothing has to be discovered by already knowing
-/// to press `?`. `area` is the transcript region the screen fills, which is what places the
-/// tips at its foot.
+/// is, where it is pointed, and where to find the rest. Padded to fill `area`,
+/// since the transcript is drawn from the bottom up, so the banner sits at the
+/// top and the rows above the prompt stay empty.
 fn welcome_text(state: &TuiState, area: Rect) -> Text<'static> {
     let accent = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
     let dim = Style::new().fg(Color::DarkGray);
+    let mut hints = Vec::new();
+    for (index, (key, what)) in WELCOME_HINTS.iter().enumerate() {
+        if index > 0 {
+            hints.push(Span::styled(" · ", dim));
+        }
+        hints.push(Span::styled(*key, dim.add_modifier(Modifier::BOLD)));
+        hints.push(Span::styled(format!(" {what}"), dim));
+    }
     let mut lines = vec![
         Line::from(vec![
             Span::styled("✻ ", accent),
@@ -1086,28 +1080,11 @@ fn welcome_text(state: &TuiState, area: Rect) -> Text<'static> {
             Span::styled(" · mode ", dim),
             Span::raw(state.execution_mode.as_str()),
         ]),
+        Line::from(hints),
     ];
-    let mut tips = Vec::new();
-    for row in WELCOME_TIPS {
-        let mut spans = Vec::new();
-        for (key, what) in *row {
-            spans.push(Span::styled(
-                *key,
-                Style::new().add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled(format!(" {what}   "), dim));
-        }
-        tips.push(Line::from(spans));
-    }
-    // The tips sit on the rows just above the prompt, where the keys they
-    // name are used; the blank rows between them and the banner absorb the
-    // rest of the area. One blank row at least, so a short window still
-    // separates the two.
-    let used = wrapped_height(&Text::from(lines.clone()), area.width)
-        + wrapped_height(&Text::from(tips.clone()), area.width);
-    let gap = usize::from(area.height).saturating_sub(used).max(1);
+    let used = wrapped_height(&Text::from(lines.clone()), area.width);
+    let gap = usize::from(area.height).saturating_sub(used);
     lines.extend(std::iter::repeat_n(Line::raw(""), gap));
-    lines.extend(tips);
     Text::from(lines)
 }
 
