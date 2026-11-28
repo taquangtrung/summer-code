@@ -1,0 +1,15 @@
+[toolchain]
+# Pinned, not floating. This file's job is reproducible local builds, which is a
+# different job from the MSRV in `Cargo.toml`: that one is the checkable
+# constraint on what this crate needs, and `channel = "stable"` would satisfy
+# neither, because "stable" means a different compiler every six weeks and a
+# clippy that finds different lints each time.
+#
+# The MSRV in `Cargo.toml` reads 1.100 because Cherry, the editor the TUI's input
+# box builds on, declares it, and Cargo refuses a dependency that needs a newer
+# compiler. It is also the oldest compiler CI builds the workspace with, since an
+# MSRV nothing checks is a guess. The sandbox design relies on
+# `std::sync::mpsc::Sender: Sync` (Rust 1.72), far below either floor, so the
+# channel choice in sandbox typechecks on both.
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]

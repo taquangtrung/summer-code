@@ -1,0 +1,184 @@
+"""Summer as a Harbor agent, for Terminal-Bench, SWE-bench Verified, and the
+other datasets Harbor runs.
+
+Harbor starts each task's container, and this adapter copies a static
+``summer`` into it and runs one headless turn on the task's instruction. The
+verifier then grades whatever the turn left behind. See README.md beside this
+file for how to build the binary and run a dataset.
+"""
+
+import json
+import shlex
+from pathlib import Path
+from typing import Annotated, override
+
+from harbor.agents.agent_auth_resolution import ModelConnectionSpec
+from harbor.agents.installed.base import BaseInstalledAgent, with_prompt_template
+from harbor.agents.options import Cli, InstalledAgentOptions
+from harbor.environments.base import BaseEnvironment
+from harbor.models.agent.context import AgentContext
+from harbor.models.model_api_format import ModelApiFormat
+from harbor.models.trial.paths import EnvironmentPaths
+from pydantic import Field
+
+# ========================================================================
+# Constants
+# ========================================================================
+
+#: The static build ``scripts/build-static.sh`` produces, from this repository.
+DEFAULT_BINARY = (
+    Path(__file__).resolve().parents[2]
+    / "target/static/x86_64-unknown-linux-musl/release/summer"
+)
+
+#: Where the binary goes in the task container.
+REMOTE_BINARY = "/usr/local/bin/summer"
+
+#: The provider a model name without one is taken to mean.
+DEFAULT_PROVIDER = "anthropic"
+
+#: The headless answer, the session journals, and stderr, under the agent's
+#: log directory, which Harbor copies back to the host after the run.
+RESULT_FILE = "summer.json"
+STDERR_FILE = "summer.stderr"
+SESSIONS_DIR = "sessions"
+
+
+# ========================================================================
+# Options
+# ========================================================================
+
+
+class SummerOptions(InstalledAgentOptions):
+    """What ``--ak name=value`` may set for a run."""
+
+    binary: str = Field(
+        default=str(DEFAULT_BINARY),
+        description="Host path of the static summer binary to install.",
+    )
+    root: str | None = Field(
+        default=None,
+        description=(
+            "Directory to run summer in, which bounds what its file tools reach. "
+            "Defaults to the task's working directory; `/` for tasks that edit "
+            "system files."
+        ),
+    )
+    max_turns: Annotated[int, Cli("--max-turns")] = Field(
+        default=200, description="Model round-trips the turn may take."
+    )
+    max_tool_calls: Annotated[int, Cli("--max-tool-calls")] = Field(
+        default=100, description="Tool calls one round-trip may make."
+    )
+
+
+# ========================================================================
+# Agent
+# ========================================================================
+
+
+class Summer(BaseInstalledAgent):
+    """Runs the summer coding agent headlessly in the task container."""
+
+    MODEL_CONNECTION = ModelConnectionSpec(
+        default_provider=DEFAULT_PROVIDER,
+        supported_api_formats=[ModelApiFormat.ANTHROPIC_MESSAGES],
+        api_key_destination_names={"anthropic": "ANTHROPIC_API_KEY"},
+    )
+
+    options_model = SummerOptions
+
+    @staticmethod
+    @override
+    def name() -> str:
+        return "summer"
+
+    @override
+    def get_version_command(self) -> str | None:
+        return f"{REMOTE_BINARY} --version"
+
+    @override
+    def parse_version(self, stdout: str) -> str:
+        return stdout.strip().removeprefix("summer").strip()
+
+    @override
+    async def install(self, environment: BaseEnvironment) -> None:
+        binary = Path(self.options.binary)
+        if not binary.is_file():
+            raise FileNotFoundError(
+                f"no summer binary at {binary}; run scripts/build-static.sh first"
+            )
+        await environment.upload_file(binary, REMOTE_BINARY)
+        await self.exec_as_root(
+            environment,
+            command=f"chmod 755 {REMOTE_BINARY} && {REMOTE_BINARY} --version",
+        )
+
+    @override
+    @with_prompt_template
+    async def run(
+        self,
+        instruction: str,
+        environment: BaseEnvironment,
+        context: AgentContext,
+    ) -> None:
+        provider, model = self._provider_and_model()
+        logs = EnvironmentPaths.agent_dir
+        enter_root = (
+            f"cd {shlex.quote(self.options.root)} && " if self.options.root else ""
+        )
+        # `--mode full` because nobody is there to answer a prompt: in a headless
+        # run an unanswered prompt is a denial, and the task's container is
+        # throwaway by design. The exit status is kept in the result file rather
+        # than returned, so a turn that stopped on a limit is still graded.
+        command = (
+            f"mkdir -p {logs} && {enter_root}"
+            f"{REMOTE_BINARY} --print {shlex.quote(instruction)} "
+            f"--output-format json --mode full "
+            f"--provider {shlex.quote(provider)} --model {shlex.quote(model)} "
+            f"{self.build_cli_flags()} "
+            f"> {logs / RESULT_FILE} 2> {logs / STDERR_FILE}; "
+            f'cp -r "$HOME/.summer/projects" {logs / SESSIONS_DIR} 2>/dev/null; true'
+        )
+        await self.exec_as_agent(
+            environment, command=command, env=dict(self.model_connection.env)
+        )
+
+    @override
+    def populate_context_post_run(self, context: AgentContext) -> None:
+        result = self._result()
+        if result is None:
+            return
+        usage = result.get("usage", {})
+        context.n_input_tokens = usage.get("input", 0)
+        context.n_cache_tokens = usage.get("cache_read", 0) + usage.get(
+            "cache_write", 0
+        )
+        context.n_output_tokens = usage.get("output", 0)
+        context.metadata = {
+            "stop": result.get("stop"),
+            "tool_calls": result.get("tool_calls"),
+            "is_error": result.get("is_error"),
+        }
+
+    def _provider_and_model(self) -> tuple[str, str]:
+        """The ``provider/model`` Harbor was given, as summer's two flags."""
+        if not self.model_name:
+            raise ValueError(
+                "pass a model with -m, such as anthropic/claude-sonnet-5-5"
+            )
+        provider, _, model = self.model_name.rpartition("/")
+        return provider or DEFAULT_PROVIDER, model
+
+    def _result(self) -> dict | None:
+        """The headless answer's last line, or ``None`` if the turn wrote none."""
+        path = self.logs_dir / RESULT_FILE
+        if not path.is_file():
+            return None
+        lines = [line for line in path.read_text().splitlines() if line.strip()]
+        if not lines:
+            return None
+        try:
+            return json.loads(lines[-1])
+        except json.JSONDecodeError:
+            return None

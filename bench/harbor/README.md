@@ -1,0 +1,46 @@
+# Public benchmarks through Harbor
+
+[Harbor](https://docs.harborframework.com/) runs agents on public benchmarks: it starts each task's container, runs the agent on the task's instruction, then grades what the agent left behind. `summer_agent.py` is summer's adapter. It copies a static `summer` into the container and runs one headless turn (`--print --mode full`).
+
+`crates/bench` is summer's own fast regression suite; this directory is for comparing summer with other agents on shared tasks.
+
+## Setup
+
+You need Docker, [uv](https://docs.astral.sh/uv/), and an Anthropic API key.
+
+```bash
+uv tool install harbor
+export ANTHROPIC_API_KEY=sk-ant-...
+```
+
+## Run
+
+```bash
+make harbor TASKS=5                     # five Terminal-Bench 2.1 tasks, to check the setup
+make harbor                             # all 89 Terminal-Bench 2.1 tasks
+make harbor DATASET=swe-bench/swe-bench-verified TASKS=50
+make harbor DATASET=aider/aider-polyglot
+make harbor MODEL=anthropic/claude-sonnet-5-5
+```
+
+`make harbor` builds the static binary first (`scripts/build-static.sh`, in Docker), then runs Harbor. Results go to `bench/harbor/jobs/<job>/`: `result.json` holds the mean reward, and each trial's `agent/` folder holds summer's answer (`summer.json`), its stderr, and its session journals. `harbor view bench/harbor/jobs` browses them.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `DATASET` | `terminal-bench/terminal-bench-2-1` | Any Harbor dataset (`harbor datasets list`) |
+| `MODEL` | `anthropic/claude-opus-5-5` | `provider/model`, as summer's `--provider` and `--model` |
+| `TASKS` | all | How many tasks to run |
+| `JOBS` | `4` | How many trials at once |
+| `HARBOR_ARGS` | none | More `harbor run` flags, such as `-k 3` for three attempts per task |
+
+The adapter takes options through `HARBOR_ARGS="--ak name=value"`:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `max_turns` | `200` | Model round-trips the turn may take |
+| `max_tool_calls` | `100` | Tool calls one round-trip may make |
+| `root` | the task's working directory | Where summer runs; its file tools reach nothing outside it, so try `--ak root=/` for tasks that edit system files |
+
+## Cost
+
+Every trial is a full agent run against the API. Start with `TASKS=5` and read `result.json` and the cost in `harbor view` before running a whole dataset. Compare harnesses on the same model: run Harbor's own `claude-code` agent (`-a claude-code`) with the same `-m` for the baseline.
