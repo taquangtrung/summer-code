@@ -51,6 +51,7 @@ While the version is below `0.1.0` the public API of every crate should be read 
 
 ### Fixed
 
+- Input and cache token counts on Z.ai read as zero. Z.ai sends zeros in `message_start` and the real counts in `message_delta`, and only the first was read, so GLM sessions under-reported usage and context fill. A count `message_delta` carries now wins.
 - The bench runner no longer copies `target/`, `__pycache__/`, `node_modules/`, or `.git/` into a run's tree. `std::fs::copy` stamps every destination with the time of the copy, so a leftover `target/` arrived with artifacts no older than the sources beside it and cargo read the stale build as fresh: the run then executed a binary compiled from whatever the fixture held when someone last checked the task by hand, which for a solved task is the solution. The criterion passed, the agent did nothing, and the cell was indistinguishable from an earned one.
 - `--allow-unenforced` was documented across the Makefile, six source files, and the bench harness as a flag a user could pass. The CLI has never parsed it; the remedy it named is to run without `--sandbox`, and every reference now says so.
 - `scripts/check-platforms.sh` listed `summer-monitor` and `mcp` among the crates to fall back to, and neither has ever been a workspace member, so the fallback path could only error.

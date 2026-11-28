@@ -311,6 +311,19 @@ impl SseDecoder {
 
     fn on_message_delta(&mut self, event: &Value) {
         self.output = as_u32(event, "/usage/output_tokens");
+        // Anthropic counts input once, in `message_start`. Z.ai sends zeros
+        // there and the real counts here, so a count this event carries wins.
+        overwrite_if_present(&mut self.input, event, "/usage/input_tokens");
+        overwrite_if_present(
+            &mut self.cache_read,
+            event,
+            "/usage/cache_read_input_tokens",
+        );
+        overwrite_if_present(
+            &mut self.cache_write,
+            event,
+            "/usage/cache_creation_input_tokens",
+        );
         if let Some(reason) = event.pointer("/delta/stop_reason").and_then(Value::as_str) {
             let category = event
                 .pointer("/delta/stop_details/category")
@@ -353,6 +366,12 @@ fn stop_reason(reason: &str, category: Option<String>) -> StopReason {
 
 fn as_u32(value: &Value, path: &str) -> u32 {
     value.pointer(path).and_then(Value::as_u64).unwrap_or(0) as u32
+}
+
+fn overwrite_if_present(field: &mut u32, value: &Value, path: &str) {
+    if let Some(count) = value.pointer(path).and_then(Value::as_u64) {
+        *field = count as u32;
+    }
 }
 
 // ========================================================================
@@ -399,6 +418,27 @@ mod tests {
         assert_eq!(end.stop, StopReason::ToolUse);
         assert_eq!(end.usage, Usage::new(10, 42, 90, 5));
         assert!(decoder.saw_message_stop());
+    }
+
+    #[test]
+    fn input_counts_sent_only_in_message_delta_reach_the_turn_end() {
+        // Z.ai's shape: zeros at the start, the real input count at the end.
+        let mut decoder = SseDecoder::new();
+        decoder.push(&event(
+            "message_start",
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":0,"output_tokens":0}}}"#,
+        ));
+        decoder.push(&event(
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":14,"output_tokens":16,"cache_read_input_tokens":3}}"#,
+        ));
+        decoder.push(&event("message_stop", r#"{"type":"message_stop"}"#));
+
+        let events = drain(&mut decoder);
+        let Some(StreamEvent::TurnEnd(end)) = events.last() else {
+            panic!("expected a TurnEnd, got {} events", events.len());
+        };
+        assert_eq!(end.usage, Usage::new(14, 16, 3, 0));
     }
 
     #[test]
