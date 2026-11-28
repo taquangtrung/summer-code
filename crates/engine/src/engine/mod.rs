@@ -250,6 +250,7 @@ pub struct TurnSummary {
     /// The model's text from its final assistant turn.
     pub text: String,
     pub tool_calls: u32,
+    /// Every model round in the turn, summed: what the turn cost.
     pub usage: Usage,
 }
 
@@ -372,9 +373,8 @@ impl Engine {
     /// looking.
     /// Everything this session has spent, across every turn it has taken.
     ///
-    /// Not the last turn's usage, which is what [`TurnSummary`] carries: a
-    /// caller that ran a sub-session and wants to report what it cost needs the
-    /// total, and summing the summaries would miss the rounds inside a turn.
+    /// Not one turn's usage, which is what [`TurnSummary`] carries: a caller
+    /// that ran a sub-session and wants to report what it cost needs the total.
     /// `cache_read` is not carried, for the reason [`Spend::as_usage`] gives.
     pub fn spent(&self) -> Usage {
         self.spend.as_usage()
@@ -730,6 +730,7 @@ impl Engine {
         let mut turns = 0u32;
         let mut tool_calls = 0u32;
         let mut last_usage = Usage::zero();
+        let mut turn_usage = Usage::zero();
         let mut last_text = String::new();
 
         loop {
@@ -744,10 +745,22 @@ impl Engine {
             // through its `cx.cancel`), so reaching here means the batch is done
             // and the partial assistant text is already journaled.
             if self.is_cancelled() {
-                return Ok(self.stop(Stop::Cancelled, last_usage, tool_calls, last_text));
+                return Ok(self.stop(
+                    Stop::Cancelled,
+                    last_usage,
+                    turn_usage,
+                    tool_calls,
+                    last_text,
+                ));
             }
             if let Some(kind) = self.exceeded_limit(turns) {
-                return Ok(self.stop(Stop::HitLimit(kind), last_usage, tool_calls, last_text));
+                return Ok(self.stop(
+                    Stop::HitLimit(kind),
+                    last_usage,
+                    turn_usage,
+                    tool_calls,
+                    last_text,
+                ));
             }
 
             let Some(Accumulated {
@@ -757,10 +770,17 @@ impl Engine {
                 usage,
             }) = self.generate_turn().await?
             else {
-                return Ok(self.stop(Stop::Cancelled, last_usage, tool_calls, last_text));
+                return Ok(self.stop(
+                    Stop::Cancelled,
+                    last_usage,
+                    turn_usage,
+                    tool_calls,
+                    last_text,
+                ));
             };
 
             last_usage = usage;
+            turn_usage = sum_usage(turn_usage, usage);
             last_text = text;
             self.spend.add(usage);
             self.record(RecordKind::ModelTurn(ModelTurn::new(
@@ -778,6 +798,7 @@ impl Engine {
                     return Ok(self.stop(
                         Stop::Refused { category },
                         last_usage,
+                        turn_usage,
                         tool_calls,
                         last_text,
                     ));
@@ -813,6 +834,7 @@ impl Engine {
                                 return Ok(self.stop(
                                     Stop::VerifyFailed,
                                     last_usage,
+                                    turn_usage,
                                     tool_calls,
                                     last_text,
                                 ));
@@ -858,6 +880,7 @@ impl Engine {
                         return Ok(self.stop(
                             Stop::PlanIncomplete,
                             last_usage,
+                            turn_usage,
                             tool_calls,
                             last_text,
                         ));
@@ -882,7 +905,13 @@ impl Engine {
                         });
                         continue;
                     }
-                    return Ok(self.stop(Stop::Done, last_usage, tool_calls, last_text));
+                    return Ok(self.stop(
+                        Stop::Done,
+                        last_usage,
+                        turn_usage,
+                        tool_calls,
+                        last_text,
+                    ));
                 }
                 StopReason::ToolUse => {}
             }
@@ -891,7 +920,7 @@ impl Engine {
             if requested.is_empty() {
                 // `tool_use` with no tool blocks is not a shape the API
                 // produces, but treating it as "keep going" would spin.
-                return Ok(self.stop(Stop::Done, last_usage, tool_calls, last_text));
+                return Ok(self.stop(Stop::Done, last_usage, turn_usage, tool_calls, last_text));
             }
 
             // Known only now, so it cannot move to the top. Every outstanding
@@ -901,6 +930,7 @@ impl Engine {
                 return Ok(self.stop(
                     Stop::HitLimit(LimitKind::ToolCalls),
                     last_usage,
+                    turn_usage,
                     tool_calls + requested.len() as u32,
                     last_text,
                 ));
@@ -1383,14 +1413,23 @@ impl Engine {
         Ok(())
     }
 
-    fn stop(&self, stop: Stop, usage: Usage, tool_calls: u32, text: String) -> TurnSummary {
+    /// `last_usage` is the final model round's, which is what the context
+    /// gauge reads; `turn_usage` is every round's, which is what the turn cost.
+    fn stop(
+        &self,
+        stop: Stop,
+        last_usage: Usage,
+        turn_usage: Usage,
+        tool_calls: u32,
+        text: String,
+    ) -> TurnSummary {
         let _span = info_span!("turn_stop", stop = ?stop).entered();
         // One usage event per turn: the final model round's `usage` plus the
         // session's cumulative totals, rendered to plain numbers so the event
         // owns no engine type. Emitted here because every `Ok` exit routes
         // through `stop`, so it lands exactly once, just before `TurnEnded`.
         self.emit(UiEvent::Usage {
-            usage,
+            usage: last_usage,
             total_tokens: self.spend.tokens(),
         });
         self.emit(UiEvent::TurnEnded { stop: stop.clone() });
@@ -1399,7 +1438,7 @@ impl Engine {
             stop,
             text,
             tool_calls,
-            usage,
+            usage: turn_usage,
         }
     }
 }
@@ -1407,6 +1446,16 @@ impl Engine {
 // ========================================================================
 // Functions
 // ========================================================================
+
+/// Two usages added field by field, saturating rather than wrapping.
+fn sum_usage(total: Usage, round: Usage) -> Usage {
+    Usage::new(
+        total.input.saturating_add(round.input),
+        total.output.saturating_add(round.output),
+        total.cache_read.saturating_add(round.cache_read),
+        total.cache_write.saturating_add(round.cache_write),
+    )
+}
 
 /// The request that asks for a session title from its first exchange.
 fn title_request(user_text: &str, assistant_text: &str) -> TurnRequest {

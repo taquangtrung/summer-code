@@ -188,6 +188,15 @@ async fn an_observed_turn_emits_the_exact_event_sequence() {
 }
 
 #[tokio::test]
+async fn a_turn_summary_counts_every_model_round_not_only_the_last() {
+    // Two rounds of 100k in and 20k out: a summary of the last alone would
+    // report half of what the turn cost.
+    let (mut engine, _sink) = build("summed", None);
+    let summary = engine.turn("read hello.txt".into()).await.unwrap();
+    assert_eq!(summary.usage, Usage::new(200_000, 40_000, 0, 0));
+}
+
+#[tokio::test]
 async fn a_failed_turn_emits_failed_instead_of_turn_ended() {
     // A stream with no TurnEnd is a broken stream: the turn errors, and the
     // narration must announce the failure rather than a clean end. The wrapper
