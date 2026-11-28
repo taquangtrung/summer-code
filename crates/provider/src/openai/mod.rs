@@ -271,6 +271,15 @@ fn drive(state: TurnState) -> impl stream::Stream<Item = StreamEvent> {
                     // `pending` until its frame is complete.
                     state.pending.push_str(&String::from_utf8_lossy(&chunk));
                     state.drain_frames();
+                    // As on the Anthropic wire: the server's own words end the
+                    // attempt, rather than "the bytes stopped" once it hangs up.
+                    if let Some(reason) = state.decoder.take_error() {
+                        let broken = ProviderError::StreamBroken(reason);
+                        if !state.restart(&broken).await {
+                            return None;
+                        }
+                        return Some((StreamEvent::TurnRestarted, state));
+                    }
                 }
                 Some(Err(error)) => {
                     let broken = ProviderError::StreamBroken(error.to_string());

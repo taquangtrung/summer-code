@@ -29,6 +29,9 @@ use crate::provider::{StreamEvent, ThinkingDelta, ToolCallStart, TurnEnd};
 /// The frame body that ends a chat-completions stream.
 const DONE: &str = "[DONE]";
 
+/// The key an error frame carries at its top level, quoted as it appears.
+const ERROR_KEY: &str = "\"error\"";
+
 // ========================================================================
 // Data Structures
 // ========================================================================
@@ -41,6 +44,10 @@ pub struct Decoder {
     /// closing order is the index order and therefore the order the model asked
     /// in, which is what the engine's batching relies on.
     calls: BTreeMap<usize, CallId>,
+    /// An `error` frame the server sent mid-stream, held until the driver asks,
+    /// so the attempt ends with the server's words rather than "the bytes
+    /// stopped".
+    error: Option<String>,
     /// Whether a text or thinking block is currently open and needs closing.
     open_text: bool,
     /// Usage from the final chunk, which arrives after the last choice.
@@ -60,6 +67,15 @@ impl Decoder {
     pub fn frame(&mut self, data: &str) -> Vec<StreamEvent> {
         let data = data.trim();
         if data.is_empty() || data == DONE {
+            return Vec::new();
+        }
+        // Checked before the chunk, which decodes an error frame as an empty
+        // chunk: vLLM, SGLang and OpenAI all end a failed stream with one.
+        // The substring test keeps the second parse off every token chunk.
+        if data.contains(ERROR_KEY)
+            && let Some(reason) = error_message(data)
+        {
+            self.error = Some(reason);
             return Vec::new();
         }
         let Ok(chunk) = serde_json::from_str::<ChatChunk>(data) else {
@@ -130,6 +146,38 @@ impl Decoder {
         }
         events
     }
+
+    /// The `error` frame the stream carried, once.
+    pub fn take_error(&mut self) -> Option<String> {
+        self.error.take()
+    }
+}
+
+// ========================================================================
+// Functions
+// ========================================================================
+
+/// The message of an `{"error": ...}` frame, with its type or code when the
+/// server gave one. The shape is loose on purpose: servers disagree on whether
+/// `error` is an object or a bare string.
+fn error_message(data: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(data).ok()?;
+    let error = value.get("error")?;
+    if let Some(text) = error.as_str() {
+        return Some(text.to_string());
+    }
+    let message = error
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("no message");
+    let kind = error.get("type").or_else(|| error.get("code")).map(|kind| {
+        kind.as_str()
+            .map_or_else(|| kind.to_string(), str::to_string)
+    });
+    Some(match kind {
+        Some(kind) => format!("{kind}: {message}"),
+        None => message.to_string(),
+    })
 }
 
 // ========================================================================
@@ -148,6 +196,30 @@ mod tests {
             .iter()
             .flat_map(|frame| decoder.frame(frame))
             .collect()
+    }
+
+    #[test]
+    fn an_in_stream_error_frame_is_surfaced_not_swallowed() {
+        // vLLM's shape for a request that overran the context mid-stream.
+        let mut decoder = Decoder::default();
+        let events = decoder.frame(
+            r#"{"error":{"object":"error","message":"maximum context length is 32768 tokens","type":"BadRequestError","code":400}}"#,
+        );
+        assert!(events.is_empty());
+        let reason = decoder.take_error().expect("the error is surfaced");
+        assert!(reason.contains("BadRequestError"), "{reason}");
+        assert!(reason.contains("maximum context length"), "{reason}");
+        assert!(
+            decoder.take_error().is_none(),
+            "taking it twice would double-report"
+        );
+    }
+
+    #[test]
+    fn padding_that_is_not_json_is_not_an_error() {
+        let mut decoder = Decoder::default();
+        assert!(decoder.frame("not json at all").is_empty());
+        assert!(decoder.take_error().is_none());
     }
 
     #[test]

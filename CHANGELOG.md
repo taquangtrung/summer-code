@@ -52,6 +52,7 @@ While the version is below `0.1.0` the public API of every crate should be read 
 
 ### Fixed
 
+- An `{"error": ...}` frame in an OpenAI-compatible stream (vLLM, SGLang, OpenAI) was dropped as padding, so the attempt ended as "bytes ended before a finish_reason" and the server's reason, such as an overrun context, never reached the journal. It now ends the attempt with the server's own words, as the Anthropic wire already did.
 - The Harbor adapter lost the journals of every run that hit Harbor's agent timeout, since it copied them out only after summer exited, and it reported a timed-out run's tokens as zero. The session store is now linked into the trial's log directory, so journals are written where Harbor collects them, and token counts are summed from the journals rather than read from a result file a killed run never writes.
 - A turn's reported usage counted only its last model round. `--print --output-format json`, the plain REPL's `[turn: …]` line, and every caller of `TurnSummary` reported a fraction of what a multi-round turn cost; a benchmark run read 7,876 tokens for a session that spent 28,600. `TurnSummary.usage` now sums every round, and the context gauge still reads the last.
 - Input and cache token counts on Z.ai read as zero. Z.ai sends zeros in `message_start` and the real counts in `message_delta`, and only the first was read, so GLM sessions under-reported usage and context fill. A count `message_delta` carries now wins.
