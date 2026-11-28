@@ -15,3 +15,5 @@ Cargo.lock.bak
 # Scratch space for spawned children (see SCRATCH_DIR in sandbox/broker.rs).
 # Pruned automatically past a day old, but still not something to commit.
 .summer/tmp/
+
+*.pyc
