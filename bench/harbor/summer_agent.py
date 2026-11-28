@@ -43,6 +43,10 @@ RESULT_FILE = "summer.json"
 STDERR_FILE = "summer.stderr"
 SESSIONS_DIR = "sessions"
 
+#: The journal record a model round writes, and the token counts it carries.
+MODEL_TURN = "model_turn"
+USAGE_FIELDS = ("input", "output", "cache_read", "cache_write")
+
 
 # ========================================================================
 # Options
@@ -136,14 +140,18 @@ class Summer(BaseInstalledAgent):
         # run an unanswered prompt is a denial, and the task's container is
         # throwaway by design. The exit status is kept in the result file rather
         # than returned, so a turn that stopped on a limit is still graded.
+        # The session store is linked into the log directory rather than copied
+        # there afterwards: Harbor kills a run at its timeout, and a copy that
+        # never ran lost the journals of exactly the runs worth reading.
+        sessions = logs / SESSIONS_DIR
         command = (
-            f"mkdir -p {logs} && {enter_root}"
+            f'mkdir -p {sessions} "$HOME/.summer" && '
+            f'ln -sfn {sessions} "$HOME/.summer/projects" && {enter_root}'
             f"{REMOTE_BINARY} --print {shlex.quote(instruction)} "
             f"--output-format json --mode full "
             f"--provider {shlex.quote(provider)} --model {shlex.quote(model)} "
             f"{self.build_cli_flags()} "
-            f"> {logs / RESULT_FILE} 2> {logs / STDERR_FILE}; "
-            f'cp -r "$HOME/.summer/projects" {logs / SESSIONS_DIR} 2>/dev/null; true'
+            f"> {logs / RESULT_FILE} 2> {logs / STDERR_FILE}; true"
         )
         await self.exec_as_agent(
             environment, command=command, env=dict(self.model_connection.env)
@@ -151,15 +159,13 @@ class Summer(BaseInstalledAgent):
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
+        usage = self._journal_usage()
+        context.n_input_tokens = usage["input"]
+        context.n_cache_tokens = usage["cache_read"] + usage["cache_write"]
+        context.n_output_tokens = usage["output"]
         result = self._result()
         if result is None:
             return
-        usage = result.get("usage", {})
-        context.n_input_tokens = usage.get("input", 0)
-        context.n_cache_tokens = usage.get("cache_read", 0) + usage.get(
-            "cache_write", 0
-        )
-        context.n_output_tokens = usage.get("output", 0)
         context.metadata = {
             "stop": result.get("stop"),
             "tool_calls": result.get("tool_calls"),
@@ -174,6 +180,27 @@ class Summer(BaseInstalledAgent):
             )
         provider, _, model = self.model_name.rpartition("/")
         return provider or DEFAULT_PROVIDER, model
+
+    def _journal_usage(self) -> dict[str, int]:
+        """Every model round's usage, summed over the session journals.
+
+        The journals rather than the result file, because a run stopped at the
+        timeout writes no result, and its journals still say what it spent.
+        """
+        totals = dict.fromkeys(USAGE_FIELDS, 0)
+        for journal in (self.logs_dir / SESSIONS_DIR).rglob("*.jsonl"):
+            for line in journal.read_text().splitlines():
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    # The last line of a run killed mid-write.
+                    continue
+                if record.get("kind") != MODEL_TURN:
+                    continue
+                usage = record.get("usage", {})
+                for field in USAGE_FIELDS:
+                    totals[field] += usage.get(field, 0)
+        return totals
 
     def _result(self) -> dict | None:
         """The headless answer's last line, or ``None`` if the turn wrote none."""
