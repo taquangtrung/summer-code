@@ -23,6 +23,15 @@ make harbor DATASET=aider/aider-polyglot
 make harbor MODEL=anthropic/claude-sonnet-5-5
 ```
 
+Any OpenAI-compatible server (vLLM, SGLang, a neocloud) runs through summer's `local` provider. Name the model as `openai/<model>`, give the endpoint as `base_url`, and put the server's key in `OPENAI_API_KEY`:
+
+```bash
+OPENAI_API_KEY=... make harbor MODEL=openai/glm-5.3 \
+  HARBOR_ARGS="--ak base_url=https://api.z.ai/api/coding/paas/v4/"
+```
+
+With a `base_url` the key goes only to that endpoint. Without one, `openai/...` means OpenAI itself.
+
 `make harbor` builds the static binary first (`scripts/build-static.sh`, in Docker), then runs Harbor. Results go to `bench/harbor/jobs/<job>/`: `result.json` holds the mean reward, and each trial's `agent/` folder holds summer's answer (`summer.json`), its stderr, and its session journals. `harbor view bench/harbor/jobs` browses them.
 
 | Variable | Default | Meaning |

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Annotated, override
 
 from harbor.agents.agent_auth_resolution import ModelConnectionSpec
+from harbor.agents.capabilities import AgentCapabilities
 from harbor.agents.installed.base import BaseInstalledAgent, with_prompt_template
 from harbor.agents.options import Cli, InstalledAgentOptions
 from harbor.environments.base import BaseEnvironment
@@ -36,6 +37,12 @@ REMOTE_BINARY = "/usr/local/bin/summer"
 
 #: The provider a model name without one is taken to mean.
 DEFAULT_PROVIDER = "anthropic"
+
+#: Summer's provider for any OpenAI-compatible server (vLLM, SGLang, a
+#: neocloud), and the variables it reads its endpoint and key from.
+LOCAL_PROVIDER = "local"
+LOCAL_BASE_URL_ENV = "SUMMER_LOCAL_BASE_URL"
+LOCAL_API_KEY_ENV = "SUMMER_LOCAL_API_KEY"
 
 #: The headless answer, the session journals, and stderr, under the agent's
 #: log directory, which Harbor copies back to the host after the run.
@@ -88,11 +95,17 @@ class SummerOptions(InstalledAgentOptions):
 class Summer(BaseInstalledAgent):
     """Runs the summer coding agent headlessly in the task container."""
 
+    # A model given `--ak base_url=...` runs on summer's local provider, which
+    # takes any OpenAI-compatible endpoint; see `_connection`.
+    capabilities = AgentCapabilities(base_url=True)
+    # Harbor reads Z.ai's key from ZAI_API_KEY; summer's zai profile reads its
+    # own variable.
     MODEL_CONNECTION = ModelConnectionSpec(
         default_provider=DEFAULT_PROVIDER,
-        supported_api_formats=[ModelApiFormat.ANTHROPIC_MESSAGES],
-        # Harbor reads Z.ai's key from ZAI_API_KEY; summer's zai profile
-        # reads its own variable.
+        supported_api_formats=[
+            ModelApiFormat.ANTHROPIC_MESSAGES,
+            ModelApiFormat.OPENAI_CHAT_COMPLETIONS,
+        ],
         api_key_destination_names={
             "anthropic": "ANTHROPIC_API_KEY",
             "zai": "SUMMER_ZAI_API_KEY",
@@ -135,7 +148,7 @@ class Summer(BaseInstalledAgent):
         environment: BaseEnvironment,
         context: AgentContext,
     ) -> None:
-        provider, model = self._provider_and_model()
+        provider, model, env = self._connection()
         logs = EnvironmentPaths.agent_dir
         enter_root = (
             f"cd {shlex.quote(self.options.root)} && " if self.options.root else ""
@@ -157,9 +170,7 @@ class Summer(BaseInstalledAgent):
             f"{self.build_cli_flags()} "
             f"> {logs / RESULT_FILE} 2> {logs / STDERR_FILE}; true"
         )
-        await self.exec_as_agent(
-            environment, command=command, env=dict(self.model_connection.env)
-        )
+        await self.exec_as_agent(environment, command=command, env=env)
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
@@ -175,6 +186,24 @@ class Summer(BaseInstalledAgent):
             "tool_calls": result.get("tool_calls"),
             "is_error": result.get("is_error"),
         }
+
+    def _connection(self) -> tuple[str, str, dict[str, str]]:
+        """Summer's provider and model, and the environment carrying its key.
+
+        With a base URL the run goes to summer's local provider at exactly that
+        endpoint, and nowhere else: under the provider's own name summer would
+        send the key to that vendor's endpoint instead, which is how a GLM key
+        once reached api.openai.com.
+        """
+        provider, model = self._provider_and_model()
+        connection = self.model_connection
+        base_url = connection.user_supplied_base_url
+        if not base_url:
+            return provider, model, dict(connection.env)
+        if not connection.api_key:
+            raise ValueError(f"a key for {base_url} is needed, as {provider}'s key")
+        env = {LOCAL_BASE_URL_ENV: base_url, LOCAL_API_KEY_ENV: connection.api_key}
+        return LOCAL_PROVIDER, model, env
 
     def _provider_and_model(self) -> tuple[str, str]:
         """The ``provider/model`` Harbor was given, as summer's two flags."""
