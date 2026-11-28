@@ -39,6 +39,7 @@ The adapter takes options through `HARBOR_ARGS="--ak name=value"`:
 | --- | --- | --- |
 | `max_turns` | `200` | Model round-trips the turn may take |
 | `max_tool_calls` | `100` | Tool calls one round-trip may make |
+| `effort` | unset | Reasoning effort, `low` to `max`; unset leaves the model's own default |
 | `root` | the task's working directory | Where summer runs; its file tools reach nothing outside it, so try `--ak root=/` for tasks that edit system files |
 
 ## Cost

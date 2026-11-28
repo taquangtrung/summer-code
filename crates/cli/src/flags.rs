@@ -47,6 +47,10 @@ pub(crate) const PROVIDER_FLAG: &str = "--provider";
 /// Overrides the selected provider's default model.
 pub(crate) const MODEL_FLAG: &str = "--model";
 
+/// Sets the reasoning effort for this session, over the stored preference. An
+/// effort sweep on a benchmark needs it per run, without editing a config file.
+pub(crate) const EFFORT_FLAG: &str = "--effort";
+
 /// Raises or lowers how many model round-trips one turn may take before it
 /// stops with a limit. A long unattended task, such as a benchmark run, needs
 /// more than the default an interactive turn gets.
@@ -89,6 +93,7 @@ const PRESENCE_FLAGS: &[&str] = &[
 /// Every flag followed by exactly one value. The scan consumes the value with
 /// its flag, so a value is never mistaken for an unknown flag.
 const VALUE_FLAGS: &[&str] = &[
+    EFFORT_FLAG,
     FORMAT_FLAG,
     KEYMAP_FLAG,
     MAX_TOOL_CALLS_FLAG,
@@ -109,6 +114,7 @@ const VALUE_FLAGS: &[&str] = &[
 pub(crate) struct Args {
     /// `-c`: continue this project's newest session.
     pub(crate) continue_session: bool,
+    pub(crate) effort: Option<String>,
     pub(crate) keymap: Option<String>,
     pub(crate) max_tool_calls: Option<String>,
     pub(crate) max_turns: Option<String>,
@@ -161,6 +167,7 @@ pub(crate) fn resolve_request(args: &[String]) -> Result<Requested, String> {
                 return Err(format!("{arg} expects a value after it"));
             };
             match arg {
+                EFFORT_FLAG => parsed.effort = Some(value),
                 KEYMAP_FLAG => parsed.keymap = Some(value),
                 MAX_TOOL_CALLS_FLAG => parsed.max_tool_calls = Some(value),
                 MAX_TURNS_FLAG => parsed.max_turns = Some(value),
@@ -225,6 +232,10 @@ pub(crate) fn usage_text() -> String {
         usage_line(
             &format!("{MODEL_FLAG} <name>"),
             "override the provider's default model",
+        ),
+        usage_line(
+            &format!("{EFFORT_FLAG} <low|medium|high|xhigh|max>"),
+            "reasoning effort for this session",
         ),
         usage_line(&format!("{KEYMAP_FLAG} <emacs|vim>"), "input editor keymap"),
         String::new(),

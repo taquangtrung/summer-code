@@ -202,6 +202,22 @@ fn an_unknown_output_format_exits_two_and_says_what_is_valid() {
 }
 
 #[test]
+fn an_unknown_effort_is_refused_and_names_the_levels_that_work() {
+    // A typo must not fall back to the stored effort: a benchmark sweep would
+    // then score the wrong level under the right label.
+    let (home, work) = scratch();
+    let output = summer(&home, &work)
+        .args(["--effort", "hgih", "-p", "hi"])
+        .output()
+        .expect("the binary runs");
+
+    assert_ne!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    let message = stderr_of(&output);
+    assert!(message.contains("hgih"), "{message}");
+    assert!(message.contains("medium"), "{message}");
+}
+
+#[test]
 fn a_usage_error_opens_no_journal() {
     // The ordering `main` documents: arguments are parsed before anything reads
     // the environment, opens a journal, or enters a sandbox, so a mistyped flag

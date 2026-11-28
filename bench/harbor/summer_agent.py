@@ -74,6 +74,10 @@ class SummerOptions(InstalledAgentOptions):
     max_tool_calls: Annotated[int, Cli("--max-tool-calls")] = Field(
         default=100, description="Tool calls one round-trip may make."
     )
+    effort: Annotated[str | None, Cli("--effort")] = Field(
+        default=None,
+        description="Reasoning effort, low to max. Unset sends none: the model's own default.",
+    )
 
 
 # ========================================================================

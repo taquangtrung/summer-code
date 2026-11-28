@@ -18,7 +18,7 @@ use tools::SkillRegistry;
 
 use crate::assemble::EngineParts;
 use crate::console::{self, Console};
-use crate::flags::{Args, MAX_TOOL_CALLS_FLAG, MAX_TURNS_FLAG};
+use crate::flags::{Args, EFFORT_FLAG, MAX_TOOL_CALLS_FLAG, MAX_TURNS_FLAG};
 use crate::mode::{self, ExecutionMode, Mode};
 use crate::permission::TerminalPrompter;
 use crate::read_only_gate::ReadOnlyGate;
@@ -118,10 +118,15 @@ impl Bootstrap {
         });
         let preferences = config.provider.as_ref();
         // Off is the default, so a stored effort that no longer parses is
-        // ignored rather than fatal.
-        let effort = preferences
-            .and_then(|prefs| prefs.effort.as_deref())
-            .and_then(Effort::parse);
+        // ignored rather than fatal; a mistyped flag is not, as with `--mode`.
+        let effort = match &args.effort {
+            Some(name) => Some(Effort::parse(name).ok_or_else(|| {
+                format!("{EFFORT_FLAG}: unknown effort `{name}` (low, medium, high, xhigh, max)")
+            })?),
+            None => preferences
+                .and_then(|prefs| prefs.effort.as_deref())
+                .and_then(Effort::parse),
+        };
         let context_window = preferences.and_then(|prefs| prefs.context_window);
         // Building the provider itself waits for the runtime, since its HTTP
         // client wants a reactor; only the config is resolved here.
