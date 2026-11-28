@@ -83,7 +83,12 @@ class Summer(BaseInstalledAgent):
     MODEL_CONNECTION = ModelConnectionSpec(
         default_provider=DEFAULT_PROVIDER,
         supported_api_formats=[ModelApiFormat.ANTHROPIC_MESSAGES],
-        api_key_destination_names={"anthropic": "ANTHROPIC_API_KEY"},
+        # Harbor reads Z.ai's key from ZAI_API_KEY; summer's zai profile
+        # reads its own variable.
+        api_key_destination_names={
+            "anthropic": "ANTHROPIC_API_KEY",
+            "zai": "SUMMER_ZAI_API_KEY",
+        },
     )
 
     options_model = SummerOptions
