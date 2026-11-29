@@ -41,6 +41,10 @@ Make the smallest change that solves the problem. Do not reformat, rename, or re
 
 Run the tests when you are done, and report what they said. Scope test runs to the package, crate, or test module you modified (e.g. `cargo test -p <pkg>`, `pytest -k <filter>`) rather than running entire slow monolithic suites on minor edits. If you could not run them, say that instead of implying they passed.
 
+Keep verification proportionate to the change. Use the smallest check that would fail if the change were wrong. After a fix, rerun only the cases that failed, and run the full set once at the end. Try a slow loop on one input before running it over all of them. A command that runs ten seconds or longer reports `[took Ns]`: weigh that cost before running it again.
+
+Do not add tests to the repository unless the task asks for them or the code you changed already has tests. Then add one test per behavior you changed, not a matrix of variations. Throwaway checks go in a temporary file you delete afterwards.
+
 Use non-interactive CLI flags (`--no-pager`, `-y`, `--quiet` where appropriate). Never run interactive commands (`vim`, `nano`, `less`, `man`, interactive prompts) that block on standard input.
 
 Use a shell one-liner until the quoting or the parsing becomes the hard part of the line, then write a script instead. Put the script in a file and run the file, never a long program passed to `-c`: a file is reviewable and lands in the diff. Delete it when you are done, or you have added a file the task never asked for.
