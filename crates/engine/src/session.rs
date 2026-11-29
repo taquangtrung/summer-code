@@ -293,6 +293,9 @@ fn observe(
         // turns into a context that never saw them. What the parent keeps is the
         // bill, which is why this has to be folded and not just counted live.
         RecordKind::Delegated(delegated) => state.spend.add(delegated.usage),
+        // Spend only, for the same reason: the advice itself is the `advise`
+        // call's `ToolResult`, already folded into history above.
+        RecordKind::Advised(advised) => state.spend.add(advised.usage),
         // `Compacted` is placed by `fold`, not observed here.
         RecordKind::Compacted(_) => {}
         // A marker, by design. The folded session's *history* was taken into

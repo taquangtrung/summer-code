@@ -51,6 +51,11 @@ pub(crate) const MODEL_FLAG: &str = "--model";
 /// effort sweep on a benchmark needs it per run, without editing a config file.
 pub(crate) const EFFORT_FLAG: &str = "--effort";
 
+/// Names the model the `advise` tool consults, as `<provider>/<model>`, over
+/// the config's `advisor` entry. A benchmark arm needs it per run; an unknown
+/// provider or a missing credential refuses to start, as `--provider` does.
+pub(crate) const ADVISOR_FLAG: &str = "--advisor";
+
 /// Asks for summarized thinking text, so the journal records what the model
 /// reasoned about rather than only the signature. Thinking is billed either
 /// way; this is what makes a run's thinking readable afterwards.
@@ -99,6 +104,7 @@ const PRESENCE_FLAGS: &[&str] = &[
 /// Every flag followed by exactly one value. The scan consumes the value with
 /// its flag, so a value is never mistaken for an unknown flag.
 const VALUE_FLAGS: &[&str] = &[
+    ADVISOR_FLAG,
     EFFORT_FLAG,
     FORMAT_FLAG,
     KEYMAP_FLAG,
@@ -118,6 +124,8 @@ const VALUE_FLAGS: &[&str] = &[
 /// say, next to the stored preference it overrides.
 #[derive(Debug, Default)]
 pub(crate) struct Args {
+    /// `--advisor <provider>/<model>`, unparsed.
+    pub(crate) advisor: Option<String>,
     /// `-c`: continue this project's newest session.
     pub(crate) continue_session: bool,
     pub(crate) effort: Option<String>,
@@ -174,6 +182,7 @@ pub(crate) fn resolve_request(args: &[String]) -> Result<Requested, String> {
                 return Err(format!("{arg} expects a value after it"));
             };
             match arg {
+                ADVISOR_FLAG => parsed.advisor = Some(value),
                 EFFORT_FLAG => parsed.effort = Some(value),
                 KEYMAP_FLAG => parsed.keymap = Some(value),
                 MAX_TOOL_CALLS_FLAG => parsed.max_tool_calls = Some(value),
@@ -246,6 +255,10 @@ pub(crate) fn usage_text() -> String {
             "reasoning effort for this session",
         ),
         usage_line(SHOW_THINKING_FLAG, "record the model's thinking as text"),
+        usage_line(
+            &format!("{ADVISOR_FLAG} <provider>/<model>"),
+            "the model the `advise` tool consults",
+        ),
         usage_line(&format!("{KEYMAP_FLAG} <emacs|vim>"), "input editor keymap"),
         String::new(),
         "Headless, with --print:".to_string(),

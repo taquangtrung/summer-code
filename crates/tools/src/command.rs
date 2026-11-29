@@ -28,6 +28,16 @@ use tokio_util::sync::CancellationToken;
 /// line is left off, so the common, cheap command carries no noise.
 const SLOW_COMMAND: Duration = Duration::from_secs(10);
 
+/// What opens the line a non-zero exit adds to a command's output.
+const EXIT_STATUS_PREFIX: &str = "[exit status ";
+
+/// The line a child ended by a signal adds instead of an exit status.
+const SIGNAL_DEATH: &str = "[killed by a signal]";
+
+/// How many trailing lines of a result [`reports_failed_exit`] reads: the status
+/// line, and the `[took Ns]` line that may follow it.
+const TRAILER_LINES: usize = 2;
+
 // ========================================================================
 // Functions
 // ========================================================================
@@ -96,8 +106,8 @@ fn format_output(output: &CommandOutput, elapsed: Duration) -> String {
     }
     if !output.success() {
         let status = match output.code {
-            Some(code) => format!("[exit status {code}]"),
-            None => "[killed by a signal]".to_string(),
+            Some(code) => format!("{EXIT_STATUS_PREFIX}{code}]"),
+            None => SIGNAL_DEATH.to_string(),
         };
         push_section(&mut content, &status);
     }
@@ -105,6 +115,22 @@ fn format_output(output: &CommandOutput, elapsed: Duration) -> String {
         push_section(&mut content, &format!("[took {}s]", elapsed.as_secs()));
     }
     content
+}
+
+/// Whether a command result rendered by `format_output` says the command
+/// failed: a non-zero exit or a death by signal.
+///
+/// **Here, beside the wording it reads, so the two cannot drift.** A failing
+/// command is an `Outcome::Ok` (see `format_output` for why), so a caller that
+/// needs to tell a failed check from a passing one, as the engine does when it
+/// briefs an advisor, has only this text to go on. Only the trailer is read: a
+/// command whose own output quotes an exit status has not failed for it.
+pub fn reports_failed_exit(content: &str) -> bool {
+    content
+        .lines()
+        .rev()
+        .take(TRAILER_LINES)
+        .any(|line| line.starts_with(EXIT_STATUS_PREFIX) || line == SIGNAL_DEATH)
 }
 
 fn push_section(content: &mut String, heading: &str) {
@@ -147,6 +173,22 @@ mod tests {
         let rendered = format_output(&output(Some(1), "", "nothing to commit\n"), Duration::ZERO);
         assert!(rendered.contains("nothing to commit"), "{rendered}");
         assert!(rendered.contains("exit status 1"), "{rendered}");
+    }
+
+    #[test]
+    fn a_failure_is_read_from_the_trailer_and_not_from_the_output() {
+        // A slow failing build puts `[took Ns]` after its status, which a check
+        // of the last line alone would miss; a passing `grep` over a log that
+        // quotes an exit status is not a failure of its own.
+        let slow = format_output(&output(Some(101), "test failed\n", ""), SLOW_COMMAND);
+        assert!(reports_failed_exit(&slow), "{slow}");
+        let killed = format_output(&output(None, "partial\n", ""), Duration::ZERO);
+        assert!(reports_failed_exit(&killed), "{killed}");
+        let quoted = format_output(
+            &output(Some(0), "[exit status 2]\nline\nline\n", ""),
+            Duration::ZERO,
+        );
+        assert!(!reports_failed_exit(&quoted), "{quoted}");
     }
 
     #[test]

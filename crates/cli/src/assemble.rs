@@ -21,6 +21,7 @@ use provider::{Effort, Provider, ProviderConfig, ProviderId, Unconfigured, trans
 use tokio::sync::mpsc::UnboundedReceiver;
 use tools::{Builtin, Dispatcher, ShellSpec, SkillRegistry, ToolSource};
 
+use crate::advisor::{Advisor, AdvisorSetup};
 use crate::discovery::LANGUAGES;
 use crate::mode::Mode;
 use crate::{config, discovery, mcp, rules, subagent};
@@ -31,6 +32,8 @@ use crate::{config, discovery, mcp, rules, subagent};
 
 /// What an engine is built from: the part of bootstrap no frontend needs.
 pub(crate) struct EngineParts {
+    /// The model the `advise` tool consults, or `None` for no such tool.
+    pub(crate) advisor: Option<AdvisorSetup>,
     pub(crate) broker: Broker,
     pub(crate) cwd: PathBuf,
     /// The persisted reasoning effort, in effect from the first turn.
@@ -82,6 +85,7 @@ pub(crate) async fn build(
     options: EngineOptions,
 ) -> Result<Assembled, Box<dyn Error>> {
     let EngineParts {
+        advisor,
         broker,
         cwd,
         effort,
@@ -135,6 +139,13 @@ pub(crate) async fn build(
             spent,
         )));
     }
+    // Offered only when an advisor resolved with a credential, for the reason
+    // `subagent` is offered only when it can run. The spend channel is the same
+    // shape as the subagent's, and journaled as its own record kind.
+    let (advice_spent, advised) = channel();
+    if let Some(setup) = advisor {
+        builtin = builtin.with_advisor(Arc::new(Advisor::new(setup, advice_spent)));
+    }
     // External tools last, so a name a server chose can never be the one the
     // dispatcher keeps: discovery namespaces every remote tool under its
     // server, and `Dispatcher::new` still refuses a duplicate.
@@ -156,6 +167,7 @@ pub(crate) async fn build(
     .limits(limits)
     .hooks(hooks)
     .delegated(delegated)
+    .advised(advised)
     .skill_gate(skill_gate)
     // Every real session, headless included: a long run overflows the window
     // the same way an interactive one does. Safe because nothing here replays

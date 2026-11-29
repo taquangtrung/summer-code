@@ -95,6 +95,18 @@ impl Builtin {
             .push(Arc::new(crate::subagent::SubagentTool::new(runner)));
         self
     }
+
+    /// Add the `advise` tool, backed by something that can actually reach the
+    /// advisor model.
+    ///
+    /// Not in the default set, for the reason `subagent` is not: a frontend with
+    /// no advisor configured, or no credential for it, offers a tool set
+    /// without it rather than a tool that cannot consult anyone.
+    pub fn with_advisor(mut self, runner: Arc<dyn crate::advise::AdviceRunner>) -> Self {
+        self.tools
+            .push(Arc::new(crate::advise::AdviseTool::new(runner)));
+        self
+    }
 }
 
 impl Default for Builtin {
@@ -166,6 +178,27 @@ mod tests {
 
         let wired = Builtin::new().with_subagent(Arc::new(NoRunner)).tools();
         assert!(wired.iter().any(|tool| tool.spec().name == "subagent"));
+    }
+
+    #[test]
+    fn the_advise_tool_is_offered_only_when_an_advisor_can_answer() {
+        // The same rule as `subagent`: without a runner the model would be told
+        // about a consult that cannot happen, and the stuck nudge would send it
+        // to a tool that does not exist.
+        struct NoAdvisor;
+
+        #[async_trait::async_trait]
+        impl crate::advise::AdviceRunner for NoAdvisor {
+            async fn advise(&self, _prompt: &str) -> Result<String, String> {
+                Ok(String::new())
+            }
+        }
+
+        let bare = Builtin::new().tools();
+        assert!(!bare.iter().any(|tool| tool.spec().name == "advise"));
+
+        let wired = Builtin::new().with_advisor(Arc::new(NoAdvisor)).tools();
+        assert!(wired.iter().any(|tool| tool.spec().name == "advise"));
     }
 
     #[test]

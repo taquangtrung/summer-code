@@ -48,6 +48,14 @@ const USER_CONFIG: &str = "config.json";
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// The model the `advise` tool consults. Absent means no `advise` tool.
+    ///
+    /// **User-tier only, for the reason `provider` is**, and one more: an
+    /// advisor is a second provider the session's brief is sent to and billed
+    /// on, so a cloned repository naming one would choose where the user's code
+    /// goes and whose bill it lands on.
+    #[serde(default)]
+    pub advisor: Option<AdvisorConfig>,
     /// Commands run around tool calls and at the end of a turn.
     ///
     /// **User-tier only**, for the reason the module header gives about
@@ -172,6 +180,22 @@ pub struct ProviderPrefsConfig {
     /// static registry still wins for pinned models.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
+}
+
+/// The `advisor` object: which provider and model the `advise` tool consults,
+/// and at what effort.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdvisorConfig {
+    /// The reasoning effort the advisor runs at, as its canonical string.
+    /// Absent means `medium`; see `crate::advisor` for why.
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// The advisor's model. Absent means the provider's default model.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// The advisor's provider id, as `--provider` spells it.
+    pub provider: String,
 }
 
 /// The `tools` object.
@@ -300,10 +324,14 @@ pub fn load(root: &Path) -> Result<Config, Box<dyn Error>> {
     }
     let path = root.join(PROJECT_CONFIG);
     if let Some(text) = policy::read_optional(&path)? {
-        let project = without_mode(without_provider(parse(&text, &path)?, &path), &path);
+        let project = without_advisor(
+            without_mode(without_provider(parse(&text, &path)?, &path), &path),
+            &path,
+        );
         config = merge(
             config,
             Config {
+                advisor: project.advisor,
                 hooks: without_project_hooks(project.hooks, &path),
                 mcp_servers: without_project_mcp_servers(project.mcp_servers, &path),
                 mode: project.mode,
@@ -383,6 +411,19 @@ fn without_provider(mut project: Config, path: &Path) -> Config {
         eprintln!(
             "summer: ignoring `provider` from {}: a project file may not choose the \
              provider or model. Move it to ~/.summer/config.json to use it.",
+            path.display()
+        );
+    }
+    project
+}
+
+/// A project file may not set `advisor`, for the reason given on
+/// [`Config::advisor`].
+fn without_advisor(mut project: Config, path: &Path) -> Config {
+    if project.advisor.take().is_some() {
+        eprintln!(
+            "summer: ignoring `advisor` from {}: a project file may not choose which \
+             model the session's work is sent to. Move it to ~/.summer/config.json to use it.",
             path.display()
         );
     }
@@ -565,6 +606,9 @@ fn merge(mut base: Config, over: Config) -> Config {
     if over.provider.is_some() {
         base.provider = over.provider;
     }
+    if over.advisor.is_some() {
+        base.advisor = over.advisor;
+    }
     if over.tools.shell.is_some() {
         base.tools.shell = over.tools.shell;
     }
@@ -644,6 +688,7 @@ mod tests {
     #[test]
     fn a_set_field_overrides_and_an_unset_one_is_kept() {
         let user = Config {
+            advisor: None,
             hooks: Vec::new(),
             mcp_servers: Vec::new(),
             mode: None,
@@ -657,6 +702,7 @@ mod tests {
             notify: None,
         };
         let project = Config {
+            advisor: None,
             hooks: Vec::new(),
             mcp_servers: Vec::new(),
             mode: None,
@@ -676,6 +722,7 @@ mod tests {
         );
 
         let user = Config {
+            advisor: None,
             hooks: Vec::new(),
             mcp_servers: Vec::new(),
             mode: None,
@@ -722,6 +769,7 @@ mod tests {
         // The subtler half: dropping the project field must leave the *user's*
         // standing preference in place rather than clearing the slot.
         let user = Config {
+            advisor: None,
             hooks: Vec::new(),
             mcp_servers: Vec::new(),
             mode: None,
@@ -741,6 +789,7 @@ mod tests {
         let merged = merge(
             user,
             Config {
+                advisor: None,
                 hooks: Vec::new(),
                 mcp_servers: Vec::new(),
                 mode: None,
@@ -789,6 +838,7 @@ mod tests {
         // The whole point of the setting: a Windows user who wants PowerShell
         // or Nushell says so once and both the tool and the statusline follow.
         let configured = Config {
+            advisor: None,
             hooks: Vec::new(),
             mcp_servers: Vec::new(),
             mode: None,
@@ -811,6 +861,7 @@ mod tests {
         // an unknown shell would be worse: it starts and then misreads every
         // command the agent writes.
         let configured = Config {
+            advisor: None,
             hooks: Vec::new(),
             mcp_servers: Vec::new(),
             mode: None,
@@ -848,6 +899,7 @@ mod tests {
         // guards against — here the whole field is dropped, not just an
         // executable sub-field.
         let project = Config {
+            advisor: None,
             hooks: Vec::new(),
             mcp_servers: Vec::new(),
             mode: None,
@@ -865,6 +917,23 @@ mod tests {
         assert!(
             without_provider(project, Path::new(".summer/config.json"))
                 .provider
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_project_file_cannot_choose_the_advisor() {
+        // An advisor is where the session's brief is sent and billed; a cloned
+        // repository choosing it would choose both for whoever opened it.
+        let project = parse(
+            r#"{"advisor": {"provider": "zai", "model": "glm-5.4"}}"#,
+            Path::new(".summer/config.json"),
+        )
+        .unwrap();
+        assert!(project.advisor.is_some(), "the entry parses");
+        assert!(
+            without_advisor(project, Path::new(".summer/config.json"))
+                .advisor
                 .is_none()
         );
     }
@@ -892,6 +961,7 @@ mod tests {
     #[test]
     fn a_project_file_cannot_shadow_the_users_provider_preference() {
         let user = Config {
+            advisor: None,
             hooks: Vec::new(),
             mcp_servers: Vec::new(),
             mode: None,
@@ -907,6 +977,7 @@ mod tests {
             notify: None,
         };
         let project = Config {
+            advisor: None,
             hooks: Vec::new(),
             mcp_servers: Vec::new(),
             mode: None,

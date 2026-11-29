@@ -64,6 +64,8 @@ pub struct Record {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RecordKind {
+    /// Tokens an `advise` call spent on the advisor model; see [`Advised`].
+    Advised(Advised),
     /// A mid-history range was summarized and dropped; see [`Compacted`].
     Compacted(Compacted),
     /// Tokens burned by a session this one delegated to; see [`Delegated`].
@@ -239,6 +241,41 @@ pub struct ProviderFailed {
 impl ProviderFailed {
     pub fn new(failure: String, attempt: u32) -> Self {
         Self { attempt, failure }
+    }
+}
+
+/// What one `advise` call cost on the advisor's provider.
+///
+/// **Its own kind, not a [`Delegated`] with a made-up journal path,** because a
+/// reader has to be able to price the two apart. A delegated sub-session runs on
+/// this session's own model and writes `model_turn` records into its own file,
+/// so a reader summing every journal already counts it; the advisor runs on a
+/// different provider and model, writes no journal of its own, and is billed at
+/// a different rate. This record is the only place its tokens exist, and
+/// `provider` and `model` are what a price table is keyed by.
+///
+/// The brief the advisor read and the advice it wrote are not repeated here:
+/// they are the `ToolCall` arguments and the `ToolResult` of `call`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Advised {
+    /// The `advise` call that consulted the advisor.
+    pub call: CallId,
+    /// The advisor's model id, as its provider names it.
+    pub model: String,
+    /// The advisor's provider id, as `--provider` spells it.
+    pub provider: String,
+    /// What the one advisor turn spent.
+    pub usage: Usage,
+}
+
+impl Advised {
+    pub fn new(call: CallId, provider: String, model: String, usage: Usage) -> Self {
+        Self {
+            call,
+            model,
+            provider,
+            usage,
+        }
     }
 }
 

@@ -41,7 +41,7 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 
-use journal::Outcome;
+use journal::{CallId, Outcome};
 use provider::{Provider, TurnMessage, TurnTool, context_window_for};
 
 use crate::session::{Entry, HistoryEntry, history_to_messages};
@@ -202,16 +202,18 @@ impl ContextManager {
     /// the history has a droppable middle, `compact` proposes dropping it; the
     /// engine applies the compaction and calls this again. With `clear_stale`,
     /// old tool output is cleared from the window first (see
-    /// [`clear_stale_results`]); the history itself is never changed.
+    /// [`clear_stale_results`]); the history itself is never changed. The
+    /// `pinned` call's result is never cleared.
     pub(crate) fn plan(
         &self,
         history: &[HistoryEntry],
         system: &str,
         tools: &[TurnTool],
         clear_stale: bool,
+        pinned: Option<&CallId>,
     ) -> WindowPlan {
         let window = if clear_stale {
-            history_to_messages(&clear_stale_results(history))
+            history_to_messages(&clear_stale_results(history, pinned))
         } else {
             history_to_messages(history)
         };
@@ -340,14 +342,27 @@ fn pair_boundary(history: &[HistoryEntry], mut end: usize) -> usize {
 /// Only the window changes. The journal keeps every result whole, and the
 /// call each stub answers stays in place, so every `tool_use` still has its
 /// `tool_result`.
-pub(crate) fn clear_stale_results(history: &[HistoryEntry]) -> Cow<'_, [HistoryEntry]> {
+///
+/// **The `pinned` result stays out of the walk entirely**: it is the advice
+/// the session is acting on, and clearing it is the drift pinning exists to
+/// stop. Out of the walk rather than merely spared, so its size does not push
+/// other results out early. When a newer consult replaces it, the old one
+/// joins the walk, and that is one cache rewrite per consult rather than one
+/// per round.
+pub(crate) fn clear_stale_results<'a>(
+    history: &'a [HistoryEntry],
+    pinned: Option<&CallId>,
+) -> Cow<'a, [HistoryEntry]> {
     let mut kept: VecDeque<(usize, usize)> = VecDeque::new();
     let mut kept_tokens = 0;
     let mut cleared = Vec::new();
     for (index, entry) in history.iter().enumerate() {
-        let Entry::Tool { outcome, .. } = &entry.entry else {
+        let Entry::Tool { call, outcome } = &entry.entry else {
             continue;
         };
+        if pinned == Some(call) {
+            continue;
+        }
         let tokens = outcome_text(outcome).len() / BYTES_PER_TOKEN;
         kept.push_back((index, tokens));
         kept_tokens += tokens;
@@ -551,17 +566,32 @@ mod tests {
         // Clearing has a cost (a re-read, a cache rewrite); short sessions,
         // the common case, must not pay it.
         let history = growing(9);
-        assert!(matches!(clear_stale_results(&history), Cow::Borrowed(_)));
+        assert!(matches!(
+            clear_stale_results(&history, None),
+            Cow::Borrowed(_)
+        ));
     }
 
     #[test]
     fn past_the_trigger_all_but_the_newest_results_are_cleared() {
         let history = growing(11);
-        let window = clear_stale_results(&history);
+        let window = clear_stale_results(&history, None);
         let stubbed = cleared(&window);
         // Entry 0 is the task; results are 1..=11, and the newest are kept.
         assert_eq!(stubbed, (1..=11 - KEEP_RECENT_RESULTS).collect::<Vec<_>>());
         assert_eq!(window.len(), history.len(), "no call loses its result");
+    }
+
+    #[test]
+    fn the_pinned_advice_survives_a_clearing_batch() {
+        // The advice is the oldest large result by the time the session acts on
+        // it, which is exactly the one a batch clears first; cleared, the model
+        // drifts back to its pre-consult idea.
+        let history = growing(12);
+        let pinned = CallId::new("c0".into());
+        let stubbed = cleared(&clear_stale_results(&history, Some(&pinned)));
+        assert!(!stubbed.contains(&1), "the pinned result was cleared");
+        assert!(stubbed.contains(&2), "the rest still clear: {stubbed:?}");
     }
 
     #[test]
@@ -572,7 +602,7 @@ mod tests {
         let full = growing(40);
         let mut previous: Vec<usize> = Vec::new();
         for len in 1..=full.len() {
-            let now = cleared(&clear_stale_results(&full[..len]));
+            let now = cleared(&clear_stale_results(&full[..len], None));
             assert!(
                 previous.iter().all(|index| now.contains(index)),
                 "a cleared result came back at length {len}"
@@ -586,14 +616,14 @@ mod tests {
         // Its stub would save nothing, and it is usually an exit status.
         let mut history = growing(11);
         history[2] = result("short", CLEAR_MIN_TOKENS * BYTES_PER_TOKEN / 2);
-        assert!(!cleared(&clear_stale_results(&history)).contains(&2));
+        assert!(!cleared(&clear_stale_results(&history, None)).contains(&2));
     }
 
     #[test]
     fn a_short_history_fits_without_compaction() {
         let context = ContextManager::new(10_000, 40);
         let history = vec![user("hi"), model("hello")];
-        let plan = context.plan(&history, "system", &[], false);
+        let plan = context.plan(&history, "system", &[], false, None);
         assert!(plan.compact.is_none(), "a short history should fit");
         assert_eq!(plan.window.len(), 2);
     }
@@ -602,7 +632,7 @@ mod tests {
     fn an_overflowing_history_proposes_compaction() {
         let context = ContextManager::new(2_000, 2);
         let history = big_history(10);
-        let plan = context.plan(&history, "system", &[], false);
+        let plan = context.plan(&history, "system", &[], false, None);
         let compaction = plan.compact.expect("overflow should compact");
         // The first user message survives; the recent window survives; the
         // middle is dropped.

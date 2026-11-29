@@ -1,5 +1,6 @@
 //! Tools: the `Tool` trait, validation, dispatch, and the built-in set.
 
+mod advise;
 mod builtin;
 mod command;
 mod dispatch;
@@ -22,7 +23,9 @@ mod vcs;
 mod verifier;
 mod web;
 
+pub use advise::{AdviceRunner, AdviseTool};
 pub use builtin::{Edit, GitTool, Grep, Read, Shell, hunk_diff};
+pub use command::reports_failed_exit;
 pub use dispatch::{Dispatcher, DuplicateTool};
 pub use glob_tool::GlobTool;
 pub use graph_tool::GraphTool;

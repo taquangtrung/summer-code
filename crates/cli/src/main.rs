@@ -17,6 +17,7 @@
 // the `SAFETY` comments at the two call sites in `repl`.
 #![allow(unsafe_code)]
 
+mod advisor;
 mod assemble;
 mod bootstrap;
 mod command;

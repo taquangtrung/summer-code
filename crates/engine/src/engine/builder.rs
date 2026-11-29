@@ -25,7 +25,7 @@ use tools::{Dispatcher, Mechanisms};
 
 use crate::context::ContextManager;
 use crate::digest::{policy_digest, prompt_digest, tools_digest};
-use crate::engine::{DelegatedRun, Engine, EngineError};
+use crate::engine::{AdvisedRun, DelegatedRun, Engine, EngineError};
 use crate::hook::HookSet;
 use crate::limits::{Limits, Spend};
 use crate::recorder::Recorder;
@@ -39,6 +39,7 @@ use crate::ui_event::Observer;
 
 /// Builds an engine with every seam injected.
 pub struct EngineBuilder {
+    advised: Receiver<AdvisedRun>,
     broker: Arc<Broker>,
     /// A context manager a caller chose, or `None` to size one to the model.
     context: Option<ContextManager>,
@@ -92,7 +93,9 @@ impl EngineBuilder {
         // an engine that drains an empty channel, which costs one `try_recv`
         // per batch and changes nothing.
         let (_, delegated) = channel();
+        let (_, advised) = channel();
         Self {
+            advised,
             broker,
             context: None,
             cwd,
@@ -156,6 +159,17 @@ impl EngineBuilder {
     /// runaway guard, statusline and usage dashboard all read the parent's.
     pub fn delegated(mut self, delegated: Receiver<DelegatedRun>) -> Self {
         self.delegated = delegated;
+        self
+    }
+
+    /// Attach the channel the advisor runner reports each consult's spend on.
+    ///
+    /// The frontend owns the sending half for the reason it owns
+    /// [`delegated`](Self::delegated)'s: it is what reaches the advisor's
+    /// provider. Without this an `advise` call's tokens appear nowhere in this
+    /// session's journal or its runaway guard.
+    pub fn advised(mut self, advised: Receiver<AdvisedRun>) -> Self {
+        self.advised = advised;
         self
     }
 
@@ -289,6 +303,7 @@ impl EngineBuilder {
             .context
             .unwrap_or_else(|| ContextManager::for_provider(self.provider.as_ref()));
         Engine {
+            advised: self.advised,
             broker: self.broker,
             context,
             context_pinned,
@@ -313,9 +328,12 @@ impl EngineBuilder {
             turn_cancel: None,
             edited: Vec::new(),
             active_plan: None,
+            failing_rounds: 0,
+            pinned_advice: None,
             plan_open: false,
             plan_nudged: false,
             pending_title: None,
+            stuck_nudges: 0,
             truncation_retries: 0,
             turn_openers: Vec::new(),
             verify_retries: 0,

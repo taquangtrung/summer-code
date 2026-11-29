@@ -28,7 +28,7 @@ mod ui_event;
 pub use context::ContextManager;
 pub use digest::{prompt_digest, tools_digest};
 pub use engine::{
-    DelegatedRun, Engine, EngineBuilder, EngineError, GoalSummary, Stop, TurnSummary,
+    AdvisedRun, DelegatedRun, Engine, EngineBuilder, EngineError, GoalSummary, Stop, TurnSummary,
 };
 pub use hook::{HookEvent, HookSet, HookVerdict};
 pub use limits::{LimitKind, Limits, Spend};

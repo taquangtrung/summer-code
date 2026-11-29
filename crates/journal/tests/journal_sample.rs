@@ -17,10 +17,10 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 use summer_journal::{
-    Access, AccessConnect, AccessExec, AccessListen, Block, BlockThinking, BlockToolUse, CallId,
-    Compacted, Decision, Delegated, Folded, ModelTurn, Outcome, Permission, ProviderFailed, Record,
-    RecordId, RecordKind, SessionId, SessionStarted, StopReason, ToolCall, ToolResult, Usage,
-    read_records, write_records,
+    Access, AccessConnect, AccessExec, AccessListen, Advised, Block, BlockThinking, BlockToolUse,
+    CallId, Compacted, Decision, Delegated, Folded, ModelTurn, Outcome, Permission, ProviderFailed,
+    Record, RecordId, RecordKind, SessionId, SessionStarted, StopReason, ToolCall, ToolResult,
+    Usage, read_records, write_records,
 };
 
 // ========================================================================
@@ -71,6 +71,7 @@ fn record(
 /// variant into the sample rather than letting it ship undocumented.
 fn tag_of(kind: &RecordKind) -> &'static str {
     match kind {
+        RecordKind::Advised(_) => "advised",
         RecordKind::Compacted(_) => "compacted",
         RecordKind::Delegated(_) => "delegated",
         RecordKind::Folded(_) => "folded",
@@ -226,6 +227,18 @@ fn sample_records() -> Vec<Record> {
             RecordKind::SessionTitled {
                 title: "Add a regression test for foo".into(),
             },
+        ),
+        record(
+            11,
+            0,
+            "AC",
+            Some("AB"),
+            RecordKind::Advised(Advised::new(
+                CallId::new("toolu_018z".into()),
+                "zai".into(),
+                "glm-5.4".into(),
+                Usage::new(14_000, 1_600, 0, 0),
+            )),
         ),
     ]
 }

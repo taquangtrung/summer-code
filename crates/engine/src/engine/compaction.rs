@@ -83,6 +83,7 @@ impl Engine {
                 &sys_prompt,
                 &tools,
                 self.mechanisms.stale_results,
+                self.pinned_advice.as_ref().map(|pinned| &pinned.call),
             );
             if let Some(compaction) = plan.compact {
                 self.apply_compaction(compaction).await?;
@@ -167,6 +168,16 @@ impl Engine {
         // own. Recorded on the `Compacted` record, a resume restates it too.
         let summary = match &self.active_plan {
             Some(plan) => format!("{summary}\n\n<active_plan>\n{plan}\n</active_plan>"),
+            None => summary,
+        };
+        // The pinned advice, for the plan's reason: its `advise` result may be
+        // in the dropped range, and a model that loses the advice drifts back
+        // to the idea it had before consulting.
+        let summary = match &self.pinned_advice {
+            Some(pinned) => format!(
+                "{summary}\n\n<pinned_advice>\n{}\n</pinned_advice>",
+                pinned.text
+            ),
             None => summary,
         };
 

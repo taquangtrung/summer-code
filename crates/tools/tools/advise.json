@@ -1,0 +1,23 @@
+{
+  "name": "advise",
+  "description": "Ask a stronger advisor model for a design or a diagnosis. It costs a frontier-model call, so use it for a design decision on a hard task before you build, or when you are stuck after several failed attempts, not for anything you can settle by reading the code or running it. The advisor sees none of this conversation and cannot run tools: the harness sends it the task, the plan, what has been tried, the last failing check, and the structure of the files you have read or edited, together with your question. It answers once, with an approach, the decisions that matter, the trap to avoid, and what to run to check it; you write the code.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "question": {
+        "type": "string",
+        "description": "What you need decided or explained, in one or two sentences: the decision you face, or the failure you cannot explain and what you already ruled out."
+      },
+      "brief": {
+        "type": "string",
+        "description": "Set by the harness from this session's history; anything you put here is replaced."
+      },
+      "files": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Set by the harness to the files this session has read or edited; anything you put here is replaced."
+      }
+    },
+    "required": ["question"]
+  }
+}

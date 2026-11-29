@@ -33,6 +33,7 @@
 //! neighbours the model already listed adjacently, so a write never overlaps
 //! anything and a read never overtakes a write the model asked for first.
 
+mod advice;
 mod batch;
 mod builder;
 mod compaction;
@@ -159,6 +160,35 @@ const TRUNCATION_PROMPT: &str = "Your last response hit the output limit before 
      discarded. Do not work the whole solution out at once: settle the next concrete step, \
      keep the reasoning short, and take that step with a tool call.";
 
+/// The tool that consults the advisor model, whose arguments the engine
+/// completes and whose answer it pins.
+const ADVISE_TOOL: &str = "advise";
+
+/// The `advise` argument the engine writes the session's brief into.
+const ADVISE_BRIEF_ARG: &str = "brief";
+
+/// The `advise` argument the engine writes the session's files into.
+const ADVISE_FILES_ARG: &str = "files";
+
+/// How many model rounds in a row must each end with a failed check before the
+/// model is told to consult the advisor.
+///
+/// Six, because two or three failures in a row is ordinary iteration on a fix,
+/// and a cheap model that has failed six rounds running is past the point where
+/// the next edit is likely to be the one: that is where a failed Haiku trial
+/// spent most of its 68 rounds.
+const STUCK_ROUNDS: u32 = 6;
+
+/// How many times one turn is told to consult. A model that ignored two nudges
+/// will ignore a third, and each one is a message in the window.
+const MAX_STUCK_NUDGES: u32 = 2;
+
+/// What the model is told when it has failed [`STUCK_ROUNDS`] rounds running
+/// and an advisor is there to ask.
+const STUCK_PROMPT: &str = "Your last several attempts have each ended in a failed check. Before trying another \
+     variation, call `advise` with what you are stuck on: the failure you cannot explain and \
+     what you have already ruled out.";
+
 /// The longest a generated session title may be, in words. Short enough that a
 /// `/resume` picker row stays one line beside the id and the age.
 const TITLE_MAX_WORDS: u8 = 6;
@@ -220,6 +250,18 @@ pub struct Engine {
     /// ablation harness is what turns one off. See
     /// [`EngineBuilder::mechanisms`](EngineBuilder::mechanisms).
     mechanisms: Mechanisms,
+    /// What `advise` calls spent on the advisor model, drained alongside the
+    /// delegated runs. Empty (a dropped sender) when no advisor is configured.
+    advised: Receiver<AdvisedRun>,
+    /// The newest advice, kept in front of the model until a newer consult
+    /// replaces it. See [`PinnedAdvice`].
+    pinned_advice: Option<PinnedAdvice>,
+    /// How many model rounds in a row have ended with a failed check this
+    /// turn. See [`STUCK_ROUNDS`].
+    failing_rounds: u32,
+    /// How many times this turn has been told to consult. See
+    /// [`MAX_STUCK_NUDGES`].
+    stuck_nudges: u32,
     /// The latest `plan` tool result. Not part of any request on its own: the
     /// result is already in history, and only a compaction that drops it
     /// carries the plan forward, inside its summary.
@@ -258,6 +300,36 @@ pub struct DelegatedRun {
     /// spend can be traced to the turns that caused it.
     pub journal: String,
     pub usage: Usage,
+}
+
+/// One consult of the advisor model, reported by whatever made it.
+///
+/// It crosses on a channel for the reason [`DelegatedRun`] does: the provider
+/// call happens inside a `&self` tool call that cannot reach the engine. It is
+/// a type of its own rather than a `DelegatedRun` because it is journaled as
+/// its own record kind, priced at its own provider's rates.
+#[derive(Debug, Clone)]
+pub struct AdvisedRun {
+    /// The advisor's model id.
+    pub model: String,
+    /// The advisor's provider id, as `--provider` spells it.
+    pub provider: String,
+    pub usage: Usage,
+}
+
+/// The newest advice, and the call that produced it.
+///
+/// **Pinned the way the active plan is, which is not by restating it every
+/// round.** The system prompt stays byte-identical across a session for the
+/// prompt cache (see `Engine::build_request`), and the advice is already in
+/// history as the `advise` call's result. What would lose it is the context
+/// machinery: stale-output clearing would stub it once enough output piled up
+/// after it, and compaction would drop it with the middle of the history. So
+/// clearing skips this call, and a compaction carries the text in its summary,
+/// exactly as it carries the plan.
+pub(crate) struct PinnedAdvice {
+    pub(crate) call: CallId,
+    pub(crate) text: String,
 }
 
 /// The result of one `Engine::turn`.
@@ -660,6 +732,7 @@ impl Engine {
             ids: vec![id],
         });
         self.active_plan = None;
+        self.pinned_advice = None;
         self.plan_open = false;
         self.edited.clear();
         if let Err(error) = self.recorder.flush() {
@@ -745,6 +818,8 @@ impl Engine {
         self.plan_nudged = false;
         self.verify_retries = 0;
         self.truncation_retries = 0;
+        self.failing_rounds = 0;
+        self.stuck_nudges = 0;
 
         let mut turns = 0u32;
         let mut tool_calls = 0u32;
@@ -972,10 +1047,12 @@ impl Engine {
                 ));
             }
 
+            let mut failed = false;
             for batch in batch_calls(&self.dispatcher, &requested) {
-                self.dispatch_batch(batch).await?;
+                failed |= self.dispatch_batch(batch).await?;
                 tool_calls += batch.len() as u32;
             }
+            self.nudge_if_stuck(failed)?;
         }
     }
 
@@ -1116,11 +1193,18 @@ impl Engine {
     /// actually finished in. A batch of one is the serial path exactly as it
     /// was, so a session that only ever uses serial tools produces the journal
     /// it always did.
-    async fn dispatch_batch(&mut self, batch: &[RequestedCall]) -> Result<(), EngineError> {
+    ///
+    /// Answers whether any call in the batch ended in a failed check, which is
+    /// what the stuck trigger counts.
+    async fn dispatch_batch(&mut self, asked: &[RequestedCall]) -> Result<bool, EngineError> {
+        let completed = self.complete_advise_args(asked);
+        let batch = completed.as_slice();
         // Journal the calls, then tell the UI they started. The order is what
-        // gives a live spinner something to replace.
+        // gives a live spinner something to replace. The UI gets the model's
+        // own arguments: a brief the harness wrote is not what the model asked,
+        // and a transcript row is no place for twenty thousand tokens of it.
         let mut toolcall_ids = Vec::with_capacity(batch.len());
-        for requested in batch {
+        for (requested, model_args) in batch.iter().zip(asked) {
             self.record(RecordKind::ToolCall(ToolCall::new(
                 requested.call.clone(),
                 requested.name.clone(),
@@ -1130,7 +1214,7 @@ impl Engine {
             self.emit(UiEvent::ToolStarted {
                 call: requested.call.clone(),
                 name: requested.name.clone(),
-                args: requested.args.clone(),
+                args: model_args.args.clone(),
             });
         }
 
@@ -1161,9 +1245,12 @@ impl Engine {
         // this machinery exists to prevent.
         self.drain_permissions(batch)?;
         self.drain_delegated(batch)?;
+        self.drain_advised(batch)?;
 
+        let mut failed = false;
         for ((requested, toolcall_id), outcome) in batch.iter().zip(toolcall_ids).zip(outcomes) {
             let outcome = annotate(&self.hooks, &self.cwd, requested, outcome).await;
+            failed |= advice::is_failure(&requested.name, &outcome);
 
             if requested.name == EDIT_TOOL {
                 // Successful edits only, and the path it wrote. A refused edit
@@ -1196,6 +1283,15 @@ impl Engine {
                 // and no instructions, and counting it would let a typo unlock
                 // the gate.
                 self.skills.record_loaded(name);
+            } else if requested.name == ADVISE_TOOL
+                && let Outcome::Ok { ref content } = outcome
+            {
+                // The newest consult replaces the last one: two pinned answers
+                // that disagree would leave the model choosing between them.
+                self.pinned_advice = Some(PinnedAdvice {
+                    call: requested.call.clone(),
+                    text: content.clone(),
+                });
             }
 
             self.record(RecordKind::ToolResult(ToolResult::new(
@@ -1211,6 +1307,76 @@ impl Engine {
                 ids: vec![toolcall_id, toolresult_id],
             });
         }
+        Ok(failed)
+    }
+
+    /// The batch with every `advise` call's `brief` and `files` written by the
+    /// harness, over whatever the model put there.
+    ///
+    /// Before the `ToolCall` is journaled, so the journal records what the tool
+    /// actually received: an auditor reading why the advisor said what it said
+    /// reads its input, not the model's question alone. History keeps the
+    /// model's own `tool_use` arguments, which is what it really sent.
+    fn complete_advise_args(&self, batch: &[RequestedCall]) -> Vec<RequestedCall> {
+        batch
+            .iter()
+            .map(|requested| {
+                let mut args = requested.args.clone();
+                if requested.name == ADVISE_TOOL
+                    && let Value::Object(fields) = &mut args
+                {
+                    let brief = advice::brief(&self.history, self.active_plan.as_deref());
+                    fields.insert(ADVISE_BRIEF_ARG.to_string(), Value::String(brief));
+                    let files = advice::files_touched(&self.history)
+                        .into_iter()
+                        .map(Value::String)
+                        .collect();
+                    fields.insert(ADVISE_FILES_ARG.to_string(), Value::Array(files));
+                }
+                RequestedCall {
+                    args,
+                    call: requested.call.clone(),
+                    name: requested.name.clone(),
+                }
+            })
+            .collect()
+    }
+
+    /// Count a round that ended in a failed check, and once [`STUCK_ROUNDS`]
+    /// have in a row, tell the model to consult the advisor.
+    ///
+    /// Only when there is an advisor to consult: telling a model to call a tool
+    /// it was never given is a failed call of its own. Journaled as a
+    /// `UserMessage` like the truncation and verify-gate prompts, so a resume
+    /// rebuilds the same conversation. The session is not stopped here; a model
+    /// that consulted twice and is still failing runs on to its limits.
+    fn nudge_if_stuck(&mut self, failed: bool) -> Result<(), EngineError> {
+        if !failed {
+            self.failing_rounds = 0;
+            return Ok(());
+        }
+        self.failing_rounds += 1;
+        let can_advise = self
+            .dispatcher
+            .specs()
+            .iter()
+            .any(|spec| spec.name == ADVISE_TOOL);
+        if self.failing_rounds < STUCK_ROUNDS
+            || self.stuck_nudges >= MAX_STUCK_NUDGES
+            || !can_advise
+        {
+            return Ok(());
+        }
+        self.failing_rounds = 0;
+        self.stuck_nudges += 1;
+        self.record(RecordKind::UserMessage {
+            text: STUCK_PROMPT.to_string(),
+        })?;
+        let id = self.head.expect("head set by record");
+        self.history.push(HistoryEntry {
+            entry: Entry::User(STUCK_PROMPT.to_string()),
+            ids: vec![id],
+        });
         Ok(())
     }
 
@@ -1266,6 +1432,27 @@ impl Engine {
             self.record(RecordKind::Delegated(journal::Delegated::new(
                 batch[0].call.clone(),
                 run.journal,
+                run.usage,
+            )))?;
+        }
+        Ok(())
+    }
+
+    /// Journal what any advisor consult spent, and add it to this session's
+    /// total.
+    ///
+    /// Added to `spend` for the reason a subagent's tokens are: the session
+    /// asked for them, and a `max_tokens` ceiling that ignored them could be
+    /// walked through by consulting. Journaled as `advised`, apart from
+    /// `delegated`, because a reader pricing the run has to price these at the
+    /// advisor's rates. The `advise` tool is serial, so `batch[0]` is the call.
+    fn drain_advised(&mut self, batch: &[RequestedCall]) -> Result<(), EngineError> {
+        while let Ok(run) = self.advised.try_recv() {
+            self.spend.add(run.usage);
+            self.record(RecordKind::Advised(journal::Advised::new(
+                batch[0].call.clone(),
+                run.provider,
+                run.model,
                 run.usage,
             )))?;
         }

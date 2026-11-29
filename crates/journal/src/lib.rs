@@ -42,8 +42,8 @@ pub use codec::{read_records, write_record, write_records};
 pub use error::JournalError;
 pub use id::{CallId, RecordId, SessionId};
 pub use record::{
-    Access, AccessConnect, AccessExec, AccessListen, Block, BlockThinking, BlockToolUse, Compacted,
-    Decision, Delegated, Folded, ModelTurn, Outcome, Permission, ProviderFailed, Record,
+    Access, AccessConnect, AccessExec, AccessListen, Advised, Block, BlockThinking, BlockToolUse,
+    Compacted, Decision, Delegated, Folded, ModelTurn, Outcome, Permission, ProviderFailed, Record,
     RecordKind, Scope, SessionStarted, StopReason, ToolCall, ToolResult, Usage,
 };
 pub use sink::{JournalSink, WriterSink};

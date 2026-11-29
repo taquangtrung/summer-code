@@ -68,7 +68,7 @@ pub(super) fn transcribe(history: &[HistoryEntry]) -> String {
 }
 
 /// `text` cut to `budget` bytes on a char boundary, saying so when it was cut.
-fn truncate(text: &str, budget: usize) -> String {
+pub(super) fn truncate(text: &str, budget: usize) -> String {
     if text.len() <= budget {
         return text.to_string();
     }

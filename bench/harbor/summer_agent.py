@@ -9,6 +9,7 @@ file for how to build the binary and run a dataset.
 
 import json
 import shlex
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Annotated, override
 
@@ -59,6 +60,10 @@ SESSIONS_DIR = "sessions"
 
 #: The journal record a model round writes, and the token counts it carries.
 MODEL_TURN = "model_turn"
+#: The journal record an ``advise`` call writes for the advisor's one turn. It
+#: names the advisor's provider and model, which a ``model_turn`` does not need
+#: to: the executor's are the run's own.
+ADVISED = "advised"
 USAGE_FIELDS = ("input", "output", "cache_read", "cache_write")
 
 #: First-party prices in USD per million tokens, per provider and journal usage
@@ -125,6 +130,13 @@ class SummerOptions(InstalledAgentOptions):
     effort: Annotated[str | None, Cli("--effort")] = Field(
         default=None,
         description="Reasoning effort, low to max. Unset sends none: the model's own default.",
+    )
+    advisor: Annotated[str | None, Cli("--advisor")] = Field(
+        default=None,
+        description=(
+            "The model the `advise` tool consults, as provider/model. Its key must "
+            "reach the container, which the adapter does for the executor's provider."
+        ),
     )
     show_thinking: Annotated[bool, Cli("--show-thinking")] = Field(
         default=False,
@@ -220,7 +232,12 @@ class Summer(BaseInstalledAgent):
 
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
-        usage = self._journal_usage()
+        executor = self._journal_usage()
+        advisors = self._advisor_usage()
+        usage = dict(executor)
+        for advised in advisors.values():
+            for field in USAGE_FIELDS:
+                usage[field] += advised[field]
         # Harbor's claude-code agent counts every prompt token as input and
         # only cache reads as cached; the journal's ``input`` is the uncached
         # remainder alone, so it is summed back up to compare like with like.
@@ -229,15 +246,32 @@ class Summer(BaseInstalledAgent):
         )
         context.n_cache_tokens = usage["cache_read"]
         context.n_output_tokens = usage["output"]
-        context.cost_usd = self._cost(usage)
+        executor_cost = _cost(self._provider_and_model(), executor)
+        advisor_cost = _advisor_cost(advisors)
+        context.cost_usd = (
+            None
+            if executor_cost is None or advisor_cost is None
+            else executor_cost + advisor_cost
+        )
+        metadata: dict = {}
+        if advisors:
+            # Per role, since the experiment is whether the cheap executor plus
+            # the advisor costs less per solve than the advisor's model alone.
+            metadata["executor_cost_usd"] = executor_cost
+            metadata["advisor_cost_usd"] = advisor_cost
+            metadata["advisor_usage"] = {
+                f"{provider}/{model}": advised
+                for (provider, model), advised in advisors.items()
+            }
         result = self._result()
-        if result is None:
-            return
-        context.metadata = {
-            "stop": result.get("stop"),
-            "tool_calls": result.get("tool_calls"),
-            "is_error": result.get("is_error"),
-        }
+        if result is not None:
+            metadata |= {
+                "stop": result.get("stop"),
+                "tool_calls": result.get("tool_calls"),
+                "is_error": result.get("is_error"),
+            }
+        if metadata:
+            context.metadata = metadata
 
     def _connection(self) -> tuple[str, str, dict[str, str]]:
         """Summer's provider and model, and the environment carrying its key.
@@ -266,25 +300,27 @@ class Summer(BaseInstalledAgent):
         provider, _, model = self.model_name.rpartition("/")
         return provider or DEFAULT_PROVIDER, model
 
-    def _cost(self, usage: dict[str, int]) -> float | None:
-        """What ``usage`` cost at first-party prices, or ``None`` for a model
-        or provider with no entry in ``PRICES_PER_MTOK``."""
-        provider, model = self._provider_and_model()
-        prices = PRICES_PER_MTOK.get((provider, model))
-        if prices is None:
-            return None
-        return (
-            sum(usage[field] * prices[field] for field in USAGE_FIELDS)
-            / TOKENS_PER_MTOK
-        )
-
     def _journal_usage(self) -> dict[str, int]:
-        """Every model round's usage, summed over the session journals.
+        """Every executor round's usage, summed over the session journals.
 
         The journals rather than the result file, because a run stopped at the
         timeout writes no result, and its journals still say what it spent.
         """
         totals = dict.fromkeys(USAGE_FIELDS, 0)
+        for record in self._journal_records(MODEL_TURN):
+            _add_usage(totals, record)
+        return totals
+
+    def _advisor_usage(self) -> dict[tuple[str, str], dict[str, int]]:
+        """Every advisor consult's usage, summed per (provider, model)."""
+        totals: dict[tuple[str, str], dict[str, int]] = {}
+        for record in self._journal_records(ADVISED):
+            key = (record.get("provider", ""), record.get("model", ""))
+            _add_usage(totals.setdefault(key, dict.fromkeys(USAGE_FIELDS, 0)), record)
+        return totals
+
+    def _journal_records(self, kind: str) -> Iterator[dict]:
+        """Every journal record of ``kind``, across the session journals."""
         for journal in (self.logs_dir / SESSIONS_DIR).rglob("*.jsonl"):
             for line in journal.read_text().splitlines():
                 try:
@@ -292,12 +328,8 @@ class Summer(BaseInstalledAgent):
                 except json.JSONDecodeError:
                     # The last line of a run killed mid-write.
                     continue
-                if record.get("kind") != MODEL_TURN:
-                    continue
-                usage = record.get("usage", {})
-                for field in USAGE_FIELDS:
-                    totals[field] += usage.get(field, 0)
-        return totals
+                if record.get("kind") == kind:
+                    yield record
 
     def _result(self) -> dict | None:
         """The headless answer's last line, or ``None`` if the turn wrote none."""
@@ -311,3 +343,36 @@ class Summer(BaseInstalledAgent):
             return json.loads(lines[-1])
         except json.JSONDecodeError:
             return None
+
+
+# ========================================================================
+# Functions
+# ========================================================================
+
+
+def _add_usage(totals: dict[str, int], record: dict) -> None:
+    """Add a journal record's ``usage`` to ``totals``, field by field."""
+    usage = record.get("usage", {})
+    for field in USAGE_FIELDS:
+        totals[field] += usage.get(field, 0)
+
+
+def _cost(provider_and_model: tuple[str, str], usage: dict[str, int]) -> float | None:
+    """What ``usage`` cost at first-party prices, or ``None`` for a model or
+    provider with no entry in ``PRICES_PER_MTOK``."""
+    prices = PRICES_PER_MTOK.get(provider_and_model)
+    if prices is None:
+        return None
+    return sum(usage[field] * prices[field] for field in USAGE_FIELDS) / TOKENS_PER_MTOK
+
+
+def _advisor_cost(advisors: dict[tuple[str, str], dict[str, int]]) -> float | None:
+    """What every advisor consult cost, or ``None`` if any advisor has no
+    price: a partial sum would report a cheaper run than the one that ran."""
+    total = 0.0
+    for provider_and_model, usage in advisors.items():
+        cost = _cost(provider_and_model, usage)
+        if cost is None:
+            return None
+        total += cost
+    return total

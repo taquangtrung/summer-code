@@ -16,6 +16,7 @@ use provider::{Display, Effort, ProviderConfig, ProviderId, UnknownProviderId};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tools::SkillRegistry;
 
+use crate::advisor::resolve_advisor;
 use crate::assemble::EngineParts;
 use crate::console::{self, Console};
 use crate::flags::{Args, EFFORT_FLAG, MAX_TOOL_CALLS_FLAG, MAX_TURNS_FLAG};
@@ -143,6 +144,7 @@ impl Bootstrap {
         if provider_config.is_none() {
             warn_no_credential(provider_id);
         }
+        let advisor = resolve_advisor(args.advisor.as_deref(), config.advisor.as_ref())?;
         // One shell for the whole session: the `shell` tool and the command
         // statusline must agree, or a line written for one is run by the other.
         let shell = config::shell(&config);
@@ -200,6 +202,7 @@ impl Bootstrap {
 
         Ok(Self {
             engine: EngineParts {
+                advisor,
                 broker,
                 cwd,
                 effort,
