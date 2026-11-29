@@ -66,11 +66,18 @@ pub enum UiEvent {
     /// no turn of this session did. The totals reported at the end of the turn
     /// already include this.
     Delegated { usage: Usage },
-    /// The turn's final accounting. `usage` is the last model round's; the
-    /// totals are the session's cumulative spend, rendered to plain numbers so
-    /// the event owns no engine type. Emitted once, just before
-    /// [`UiEvent::TurnEnded`].
-    Usage { usage: Usage, total_tokens: u64 },
+    /// The turn's final accounting. `usage` is the last model round's, which is
+    /// what the context gauge reads: that round's prompt is what the window
+    /// holds now. `turn` is every round's, which is what the turn cost; a
+    /// frontend that totals `usage` per turn undercounts every turn of more
+    /// than one round. `total_tokens` is the session's cumulative spend,
+    /// rendered to a plain number so the event owns no engine type. Emitted
+    /// once, just before [`UiEvent::TurnEnded`].
+    Usage {
+        usage: Usage,
+        turn: Usage,
+        total_tokens: u64,
+    },
     /// The turn ended cleanly. `Ok` paths only; see [`UiEvent::Failed`] for errors.
     TurnEnded { stop: Stop },
     /// The turn could not proceed (provider, sink, truncation). Emitted on every
@@ -132,6 +139,7 @@ mod tests {
             },
             UiEvent::Usage {
                 usage: Usage::new(1, 2, 3, 4),
+                turn: Usage::new(5, 6, 7, 8),
                 total_tokens: 7,
             },
             UiEvent::TurnEnded { stop: Stop::Done },

@@ -968,7 +968,7 @@ pub fn item_text_with(item: &Item, expand: bool) -> Text<'static> {
     }
 }
 
-/// The dim line that closes a turn, e.g. `done in 34s · 101.8k tokens · 1 edit
+/// The dim line that closes a turn, e.g. `done in 34s · ↑101.8k ↓1.8k · 1 edit
 /// · 1 failed command`. A count that is zero is left off: the line is read at
 /// a glance, and "0 failed commands" is a word to read past on every turn.
 fn turn_summary_line(summary: &TurnSummary) -> Line<'static> {
@@ -978,8 +978,12 @@ fn turn_summary_line(summary: &TurnSummary) -> Line<'static> {
         "stopped after"
     };
     let mut facts = vec![format!("{verb} {}", format_elapsed(summary.elapsed))];
-    if summary.tokens > 0 {
-        facts.push(format!("{} tokens", format_token_count(summary.tokens)));
+    if summary.uploaded > 0 || summary.downloaded > 0 {
+        facts.push(format!(
+            "↑{} ↓{}",
+            format_token_count(summary.uploaded),
+            format_token_count(summary.downloaded)
+        ));
     }
     if summary.edits > 0 {
         facts.push(count(summary.edits, "edit", "edits"));

@@ -1935,16 +1935,17 @@ fn an_edit_diff_numbers_its_lines_and_drops_the_file_header() {
 #[test]
 fn a_finished_turn_closes_on_one_line_of_what_it_took() {
     let summary = Item::TurnSummary(crate::tui::state::TurnSummary {
+        downloaded: 1_840,
         edits: 1,
         elapsed: std::time::Duration::from_secs(34),
         failed_commands: 2,
         finished: true,
-        tokens: 101_840,
+        uploaded: 101_800,
     });
     let line = &item_text_with(&summary, false).lines[0];
     assert_eq!(
         line.to_string(),
-        "done in 34s · 101.8k tokens · 1 edit · 2 failed commands"
+        "done in 34s · ↑101.8k ↓1.8k · 1 edit · 2 failed commands"
     );
     let failed = line.spans.last().expect("a span");
     assert_eq!(

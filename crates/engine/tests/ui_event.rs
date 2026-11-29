@@ -170,6 +170,7 @@ async fn an_observed_turn_emits_the_exact_event_sequence() {
     match &events[4] {
         UiEvent::Usage {
             usage,
+            turn,
             total_tokens,
         } => {
             assert_eq!(
@@ -178,6 +179,11 @@ async fn an_observed_turn_emits_the_exact_event_sequence() {
                 "usage is the last round's"
             );
             assert_eq!(*total_tokens, 240_000, "total_tokens is cumulative");
+            assert_eq!(
+                *turn,
+                Usage::new(200_000, 40_000, 0, 0),
+                "turn is every round's, not the last one's"
+            );
         }
         other => panic!("expected Usage, got {other:?}"),
     }

@@ -1647,12 +1647,14 @@ impl Engine {
         text: String,
     ) -> TurnSummary {
         let _span = info_span!("turn_stop", stop = ?stop).entered();
-        // One usage event per turn: the final model round's `usage` plus the
-        // session's cumulative totals, rendered to plain numbers so the event
-        // owns no engine type. Emitted here because every `Ok` exit routes
-        // through `stop`, so it lands exactly once, just before `TurnEnded`.
+        // One usage event per turn: the final model round's `usage`, the whole
+        // turn's, and the session's cumulative totals, rendered to plain numbers
+        // so the event owns no engine type. Emitted here because every `Ok` exit
+        // routes through `stop`, so it lands exactly once, just before
+        // `TurnEnded`.
         self.emit(UiEvent::Usage {
             usage: last_usage,
+            turn: turn_usage,
             total_tokens: self.spend.tokens(),
         });
         self.emit(UiEvent::TurnEnded { stop: stop.clone() });

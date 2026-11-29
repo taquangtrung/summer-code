@@ -89,10 +89,9 @@ pub struct TuiState {
     /// line at the tail of the conversation area. `Some` only while streaming;
     /// cleared when the turn ends or fails.
     pub turn_started_at: Option<Instant>,
-    /// The session's billed tokens when the in-flight turn started, so the
-    /// end-of-turn line can say what this turn added. `Usage` reports only the
-    /// last model round, and a turn of many rounds costs all of them.
-    pub turn_start_tokens: u64,
+    /// What the in-flight turn spent over all its rounds, once its `Usage`
+    /// event arrives. The end-of-turn line reads it; `None` until then.
+    pub turn_tokens: Option<Usage>,
     /// When the thinking block at the tail of the transcript began, so it can
     /// say how long it took once the model moves on. `None` outside one.
     pub thinking_started_at: Option<Instant>,
@@ -349,6 +348,8 @@ pub enum Item {
 /// counts a developer checks first (did it change files, did anything fail).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnSummary {
+    /// Tokens the turn's rounds wrote, thinking included.
+    pub downloaded: u64,
     /// Edits that landed this turn.
     pub edits: usize,
     pub elapsed: Duration,
@@ -356,8 +357,8 @@ pub struct TurnSummary {
     pub failed_commands: usize,
     /// The turn ended as `Done`, rather than cancelled or stopped short.
     pub finished: bool,
-    /// Billed tokens this turn added to the session.
-    pub tokens: u64,
+    /// Tokens the turn's rounds sent, cached or not, across all of them.
+    pub uploaded: u64,
 }
 
 /// The view of one tool call across its lifecycle.
@@ -607,7 +608,7 @@ impl TuiState {
             context_budget: None,
             streaming: false,
             turn_started_at: None,
-            turn_start_tokens: 0,
+            turn_tokens: None,
             thinking_started_at: None,
             turn_uploaded_tokens: 0,
             turn_downloaded_tokens: 0,
@@ -865,7 +866,7 @@ pub fn reduce(state: &mut TuiState, event: UiEvent) {
     }
     match event {
         UiEvent::TurnStarted { user } => {
-            state.turn_start_tokens = state.status.total_tokens;
+            state.turn_tokens = None;
             state.turn_uploaded_tokens = state
                 .status
                 .context_tokens
@@ -952,6 +953,7 @@ pub fn reduce(state: &mut TuiState, event: UiEvent) {
         }
         UiEvent::Usage {
             usage,
+            turn,
             total_tokens,
         } => {
             state.status.total_tokens = total_tokens;
@@ -959,7 +961,10 @@ pub fn reduce(state: &mut TuiState, event: UiEvent) {
                 u64::from(usage.input) + u64::from(usage.cache_read) + u64::from(usage.cache_write);
             state.turn_downloaded_tokens = u64::from(usage.output);
             state.status.context_tokens = state.turn_uploaded_tokens + state.turn_downloaded_tokens;
-            state.usage.push(usage);
+            // The turn's, not the last round's: `/usage` totals this vector,
+            // and a turn of many rounds costs all of them.
+            state.usage.push(turn);
+            state.turn_tokens = Some(turn);
         }
         // The totals on `Usage` already include this; what the vector adds is
         // the ability to say how much of the bill was delegated.
@@ -1014,6 +1019,7 @@ fn turn_summary(state: &TuiState, finished: bool) -> TurnSummary {
         }
     }
     TurnSummary {
+        downloaded: state.turn_tokens.map_or(0, |turn| u64::from(turn.output)),
         edits,
         elapsed: state
             .turn_started_at
@@ -1021,10 +1027,9 @@ fn turn_summary(state: &TuiState, finished: bool) -> TurnSummary {
             .unwrap_or_default(),
         failed_commands,
         finished,
-        tokens: state
-            .status
-            .total_tokens
-            .saturating_sub(state.turn_start_tokens),
+        uploaded: state.turn_tokens.map_or(0, |turn| {
+            u64::from(turn.input) + u64::from(turn.cache_read) + u64::from(turn.cache_write)
+        }),
     }
 }
 

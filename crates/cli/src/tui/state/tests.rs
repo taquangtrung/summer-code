@@ -142,6 +142,7 @@ fn turn_reset_drops_the_in_flight_assistant_message() {
 fn usage_updates_the_status_totals() {
     let state = reduce_all(vec![UiEvent::Usage {
         usage: journal::Usage::new(1, 2, 0, 0),
+        turn: journal::Usage::new(1, 2, 0, 0),
         total_tokens: 4500,
     }]);
     assert_eq!(state.status.total_tokens, 4500);
@@ -154,6 +155,7 @@ fn usage_sets_context_tokens_including_cache_read() {
     // 100 input + 9 cache_read + 0 cache_write + 20 output = 129 in play.
     let state = reduce_all(vec![UiEvent::Usage {
         usage: journal::Usage::new(100, 20, 9, 0),
+        turn: journal::Usage::new(100, 20, 9, 0),
         total_tokens: 120,
     }]);
     assert_eq!(state.status.context_tokens, 129);
@@ -758,7 +760,10 @@ fn a_turn_ends_with_what_it_took() {
     reduce(
         &mut state,
         UiEvent::Usage {
+            // The last round's is smaller than the turn's: the line must read
+            // the turn's, or a turn of many rounds reports one round's cost.
             usage: Usage::new(5_000, 300, 0, 0),
+            turn: Usage::new(9_000, 700, 2_000, 0),
             total_tokens: 6_300,
         },
     );
@@ -771,7 +776,14 @@ fn a_turn_ends_with_what_it_took() {
     };
     assert_eq!(summary.edits, 1);
     assert_eq!(summary.failed_commands, 1, "the passing command is not one");
-    assert_eq!(summary.tokens, 5_300, "what this turn added, not the total");
+    assert_eq!(
+        summary.uploaded, 11_000,
+        "every round's prompt, cached included"
+    );
+    assert_eq!(
+        summary.downloaded, 700,
+        "every round's output, not the last one's"
+    );
     assert!(summary.finished);
     assert_eq!(summary.elapsed.as_secs(), 34);
 }
