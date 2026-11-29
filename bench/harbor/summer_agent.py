@@ -35,6 +35,13 @@ DEFAULT_BINARY = (
 #: Where the binary goes in the task container.
 REMOTE_BINARY = "/usr/local/bin/summer"
 
+#: What the container gets besides summer, matching what Harbor's own
+#: ``claude-code`` agent installs before it runs. Terminal-Bench graders fetch
+#: their tooling with ``curl``; a container where the agent left none makes
+#: grading download it, and on a flaky network that failed summer's trials
+#: and not Claude Code's for no reason either agent caused.
+SYSTEM_DEPENDENCIES = ("curl",)
+
 #: The provider a model name without one is taken to mean.
 DEFAULT_PROVIDER = "anthropic"
 
@@ -160,6 +167,7 @@ class Summer(BaseInstalledAgent):
             raise FileNotFoundError(
                 f"no summer binary at {binary}; run scripts/build-static.sh first"
             )
+        await self.ensure_system_dependencies(environment, SYSTEM_DEPENDENCIES)
         await environment.upload_file(binary, REMOTE_BINARY)
         await self.exec_as_root(
             environment,
