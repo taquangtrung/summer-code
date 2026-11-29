@@ -73,7 +73,7 @@ fn text_deltas_append_to_one_assistant_item() {
     ]);
     assert!(matches!(
         state.transcript.as_slice(),
-        [Item::User(u), Item::Assistant(a)] if u == "hi" && a == "hello"
+        [Item::User(u), Item::Assistant(a), Item::TurnSummary(_)] if u == "hi" && a == "hello"
     ));
     assert!(!state.streaming);
 }
@@ -133,8 +133,8 @@ fn turn_reset_drops_the_in_flight_assistant_message() {
         },
     ]);
     assert!(matches!(
-        state.transcript.last(),
-        Some(Item::Assistant(a)) if a == "real text"
+        state.transcript.as_slice(),
+        [Item::User(_), Item::Assistant(a), Item::TurnSummary(_)] if a == "real text"
     ));
 }
 
@@ -239,7 +239,9 @@ fn rebuild_transcript_replays_the_recorded_conversation() {
     ];
     let items = rebuild_transcript(&records);
     assert!(matches!(&items[0], Item::User(t) if t == "read it"));
-    assert!(matches!(&items[1], Item::Thinking { text, collapsed: true } if text == "pondering"));
+    assert!(
+        matches!(&items[1], Item::Thinking { text, collapsed: true, .. } if text == "pondering")
+    );
     assert!(matches!(&items[2], Item::Assistant(t) if t == "on it"));
     match &items[3] {
         Item::Tool(view) => {
@@ -641,4 +643,153 @@ fn format_age_renders_compact_relative_durations() {
         format_age_from(base, base + Duration::from_secs(2 * 365 * 86400)),
         "2y ago"
     );
+}
+
+/// A turn with one tool call that finished with `outcome`.
+fn one_call(name: &str, args: serde_json::Value, outcome: Outcome) -> TuiState {
+    let call = CallId::new("c".into());
+    reduce_all(vec![
+        UiEvent::TurnStarted { user: "go".into() },
+        UiEvent::ToolStarted {
+            call: call.clone(),
+            name: name.into(),
+            args,
+        },
+        UiEvent::ToolFinished { call, outcome },
+    ])
+}
+
+fn last_tool(state: &TuiState) -> &ToolView {
+    state
+        .transcript
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            Item::Tool(view) => Some(view),
+            _ => None,
+        })
+        .expect("a tool row")
+}
+
+#[test]
+fn a_command_that_exits_non_zero_is_a_failure_with_its_code() {
+    // The tool reports it as `Ok` so the model keeps the output; drawn as
+    // `Ok`, a failing test run was a green tick.
+    let state = one_call(
+        "shell",
+        serde_json::json!({"command": "pytest"}),
+        Outcome::Ok {
+            content: "1 failed\n[exit status 1]\n".into(),
+        },
+    );
+    let tool = last_tool(&state);
+    assert_eq!(tool.status, ToolStatus::Failed);
+    assert_eq!(tool.result_note.as_deref(), Some("exit 1"));
+    // Only a command's trailer counts: `grep` exits 1 for "no matches".
+    let state = one_call(
+        "grep",
+        serde_json::json!({"pattern": "x"}),
+        Outcome::Ok {
+            content: "[exit status 1]\n".into(),
+        },
+    );
+    let tool = last_tool(&state);
+    assert_eq!(tool.status, ToolStatus::Done);
+    assert_eq!(tool.result_note.as_deref(), Some("no matches"));
+}
+
+#[test]
+fn a_tool_row_names_its_precise_target_and_what_it_found() {
+    assert_eq!(
+        summarize_args(
+            "read",
+            &serde_json::json!({"path": "server.py", "offset": 30, "limit": 40})
+        ),
+        "server.py:30-69"
+    );
+    assert_eq!(
+        summarize_args("read", &serde_json::json!({"path": "server.py"})),
+        "server.py"
+    );
+    assert_eq!(
+        summarize_args("grep", &serde_json::json!({"pattern": "def SetVal"})),
+        "\"def SetVal\" ."
+    );
+    // Matches are `path:line:text`; a context line or a bare path is not one.
+    let state = one_call(
+        "grep",
+        serde_json::json!({"pattern": "fn"}),
+        Outcome::Ok {
+            content: "a.rs:1:fn a\na.rs-2-ctx\nb.rs:9:fn b".into(),
+        },
+    );
+    assert_eq!(last_tool(&state).result_note.as_deref(), Some("2 matches"));
+}
+
+#[test]
+fn a_turn_ends_with_what_it_took() {
+    let mut state = TuiState::new(status());
+    state.status.total_tokens = 1_000;
+    let finish = |call: &str, name: &str, content: &str| {
+        [
+            UiEvent::ToolStarted {
+                call: CallId::new(call.into()),
+                name: name.into(),
+                args: serde_json::json!({}),
+            },
+            UiEvent::ToolFinished {
+                call: CallId::new(call.into()),
+                outcome: Outcome::Ok {
+                    content: content.into(),
+                },
+            },
+        ]
+    };
+    reduce(&mut state, UiEvent::TurnStarted { user: "go".into() });
+    // Back-dated, so the elapsed time is a whole number of seconds.
+    state.turn_started_at = Instant::now().checked_sub(Duration::from_secs(34));
+    for event in finish("e", EDIT_TOOL, "@@ -1 +1 @@")
+        .into_iter()
+        .chain(finish("s", "shell", "boom\n[exit status 2]"))
+        .chain(finish("ok", "shell", "fine"))
+    {
+        reduce(&mut state, event);
+    }
+    reduce(
+        &mut state,
+        UiEvent::Usage {
+            usage: Usage::new(5_000, 300, 0, 0),
+            total_tokens: 6_300,
+        },
+    );
+    reduce(&mut state, UiEvent::TurnEnded { stop: Stop::Done });
+    let Some(Item::TurnSummary(summary)) = state.transcript.last() else {
+        panic!(
+            "the turn closes on its summary: {:?}",
+            state.transcript.last()
+        );
+    };
+    assert_eq!(summary.edits, 1);
+    assert_eq!(summary.failed_commands, 1, "the passing command is not one");
+    assert_eq!(summary.tokens, 5_300, "what this turn added, not the total");
+    assert!(summary.finished);
+    assert_eq!(summary.elapsed.as_secs(), 34);
+}
+
+#[test]
+fn a_thinking_block_learns_its_duration_when_the_model_moves_on() {
+    let mut state = reduce_all(vec![
+        UiEvent::TurnStarted { user: "go".into() },
+        UiEvent::ThinkingDelta { text: "hm".into() },
+        UiEvent::ThinkingDelta { text: "m".into() },
+    ]);
+    assert!(matches!(
+        state.transcript.last(),
+        Some(Item::Thinking { duration: None, .. })
+    ));
+    reduce(&mut state, UiEvent::TextDelta { text: "so".into() });
+    assert!(matches!(
+        state.transcript.iter().rev().nth(1),
+        Some(Item::Thinking { duration: Some(_), text, .. }) if text == "hmm"
+    ));
 }

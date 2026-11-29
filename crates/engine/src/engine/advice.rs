@@ -41,10 +41,6 @@ const FAILURE_TAIL_LINES: usize = 50;
 /// The most files the brief names, most recently touched first.
 const MAX_BRIEF_FILES: usize = 8;
 
-/// The tools whose `Ok` result can still be a failed check: their output ends
-/// with the command's exit status (see `tools::reports_failed_exit`).
-const COMMAND_TOOLS: &[&str] = &["shell", "shell_output"];
-
 /// The tools whose `path` argument names a file the session worked on.
 const FILE_TOOLS: &[&str] = &["read", "edit"];
 
@@ -130,7 +126,7 @@ pub(super) fn is_failure(name: &str, outcome: &Outcome) -> bool {
     match outcome {
         Outcome::Err { .. } | Outcome::Denied { .. } | Outcome::TimedOut => true,
         Outcome::Ok { content } => {
-            COMMAND_TOOLS.contains(&name) && tools::reports_failed_exit(content)
+            tools::COMMAND_TOOLS.contains(&name) && tools::reports_failed_exit(content)
         }
     }
 }

@@ -25,7 +25,7 @@ use crate::tui::markdown::{
 };
 use crate::tui::state::{
     Item, PickerStage, PlanDisplay, PlanProgress, SecretInput, ToolStatus, ToolView, TuiState,
-    format_age, truncate,
+    TurnSummary, count, format_age, format_duration_compact, truncate,
 };
 use crate::tui::theme;
 
@@ -94,6 +94,32 @@ const EDIT_RESULT_PREFIX: &str = "Successfully replaced in ";
 
 /// The status footer's height: the statusline and the editing mode share it.
 const STATUS_ROWS: u16 = 1;
+
+/// What a collapsed failed command's error line is picked by: the words test
+/// runners and compilers open or mark an error with (Rust's `error:` and
+/// `panicked`, Python's `Error`, a test harness's `FAILED`). The first line
+/// carrying one is usually the line a developer would open the output for.
+const ERROR_MARKERS: &[&str] = &["error:", "Error", "FAILED", "panicked"];
+
+/// The prefix pytest marks each line of a failing assertion with.
+const PYTEST_ERROR_PREFIX: &str = "E  ";
+
+/// What opens a unified diff's hunk header.
+const HUNK_HEADER_PREFIX: &str = "@@ ";
+
+/// The lines that open a file's section of a unified diff, before its first
+/// hunk. The tool row above already names the file, so the transcript drops
+/// them; the pager keeps the raw text.
+const DIFF_FILE_HEADERS: &[&str] = &["diff --git ", "index ", "--- ", "+++ "];
+
+/// What joins the facts on the end-of-turn line.
+const SUMMARY_SEPARATOR: &str = " · ";
+
+/// How a duration under a second reads, where the compact form has nothing.
+const UNDER_A_SECOND: &str = "<1s";
+
+/// What marks the permission question, in the warning colour.
+const PROMPT_QUESTION_MARKER: &str = "summer: ";
 
 // ========================================================================
 // Data Structures
@@ -178,10 +204,7 @@ pub fn view(state: &mut TuiState, input: &InputEditor, frame: &mut Frame) {
         }
         if let Some(prompt) = &state.pending_prompt {
             // Print the question right below the current conversation during reasoning/turns
-            text.lines.push(Line::from(Span::styled(
-                format!("summer: {}", prompt.description),
-                theme::warn().add_modifier(Modifier::BOLD),
-            )));
+            text.lines.push(prompt_question_line(&prompt.description));
             if let Some(diff) = &prompt.diff {
                 text.lines.extend(prompt_diff_lines(diff));
             }
@@ -259,7 +282,10 @@ pub fn view(state: &mut TuiState, input: &InputEditor, frame: &mut Frame) {
     render_input_box(state, input, areas.input, frame);
 
     if areas.status.height > 0 {
-        frame.render_widget(state.statusline.render(&state.status), areas.status);
+        frame.render_widget(
+            state.statusline.render(&state.status, areas.status.width),
+            areas.status,
+        );
     }
 }
 
@@ -773,21 +799,44 @@ pub fn transcript_text_expanded(transcript: &[Item], streaming: bool) -> Text<'s
 
 fn transcript_text_with(transcript: &[Item], expand: bool, streaming: bool) -> Text<'static> {
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut previous: Option<&Item> = None;
     for (index, item) in transcript.iter().enumerate() {
+        // A reply that is only blank lines (the `\n\n` a model streams before
+        // a tool call) has nothing to show, and drawing it would put two
+        // blank rows where the rhythm is one.
+        if matches!(item, Item::Assistant(text) if trim_blank_lines(text).is_empty()) {
+            continue;
+        }
         // A run of tool calls is one block, the way a shell history reads:
         // a blank row between every call spent half the screen on spacing.
-        let consecutive_tools = matches!(item, Item::Tool(_))
-            && matches!(transcript[index - index.min(1)], Item::Tool(_));
-        if index > 0 && !consecutive_tools {
+        let consecutive_tools =
+            matches!(item, Item::Tool(_)) && matches!(previous, Some(Item::Tool(_)));
+        if previous.is_some() && !consecutive_tools {
             lines.push(Line::raw(""));
         }
+        previous = Some(item);
         let growing = streaming && index + 1 == transcript.len();
         match item {
-            Item::Assistant(text) if growing => lines.extend(render_markdown_live(text)),
+            Item::Assistant(text) if growing => {
+                lines.extend(render_markdown_live(trim_blank_lines(text)));
+            }
             _ => lines.extend(item_text_with(item, expand)),
         }
     }
     Text::from(lines)
+}
+
+/// `text` without the blank lines that open or close it, keeping the first
+/// line's indentation. Spacing between blocks is the transcript's to decide:
+/// a reply streamed as `\n\nFixed it.` drew three blank rows above itself
+/// where every other block has one.
+fn trim_blank_lines(text: &str) -> &str {
+    let start = text
+        .find(|ch: char| !ch.is_whitespace())
+        .map_or(text.len(), |first| {
+            text[..first].rfind('\n').map_or(0, |newline| newline + 1)
+        });
+    text[start..].trim_end()
 }
 
 /// Soft-wrap the prompt buffer to `width` columns and compute the visual cursor
@@ -890,10 +939,14 @@ fn fitting_prefix(text: &str, width: usize) -> usize {
 pub fn item_text_with(item: &Item, expand: bool) -> Text<'static> {
     match item {
         Item::User(text) => Text::from(user_lines(text)),
-        Item::Assistant(text) => render_markdown_cached(text),
-        Item::Thinking { text, collapsed } => {
+        Item::Assistant(text) => render_markdown_cached(trim_blank_lines(text)),
+        Item::Thinking {
+            text,
+            collapsed,
+            duration,
+        } => {
             if *collapsed && !expand {
-                Text::from(thinking_marker())
+                Text::from(thinking_marker(*duration))
             } else {
                 Text::from(
                     text.lines()
@@ -911,7 +964,68 @@ pub fn item_text_with(item: &Item, expand: bool) -> Text<'static> {
                 .map(|line| Line::from(Span::styled(line.to_string(), theme::error())))
                 .collect::<Vec<_>>(),
         ),
+        Item::TurnSummary(summary) => Text::from(turn_summary_line(summary)),
     }
+}
+
+/// The dim line that closes a turn, e.g. `done in 34s · 101.8k tokens · 1 edit
+/// · 1 failed command`. A count that is zero is left off: the line is read at
+/// a glance, and "0 failed commands" is a word to read past on every turn.
+fn turn_summary_line(summary: &TurnSummary) -> Line<'static> {
+    let verb = if summary.finished {
+        "done in"
+    } else {
+        "stopped after"
+    };
+    let mut facts = vec![format!("{verb} {}", format_elapsed(summary.elapsed))];
+    if summary.tokens > 0 {
+        facts.push(format!("{} tokens", format_token_count(summary.tokens)));
+    }
+    if summary.edits > 0 {
+        facts.push(count(summary.edits, "edit", "edits"));
+    }
+    let mut spans = vec![Span::styled(facts.join(SUMMARY_SEPARATOR), theme::muted())];
+    // The one fact on the line that asks for something, so the one in colour.
+    if summary.failed_commands > 0 {
+        spans.push(Span::styled(SUMMARY_SEPARATOR, theme::muted()));
+        spans.push(Span::styled(
+            count(summary.failed_commands, "failed command", "failed commands"),
+            theme::error(),
+        ));
+    }
+    Line::from(spans)
+}
+
+/// A duration as the transcript writes it: `34s`, `1m 5s`, or `<1s`.
+fn format_elapsed(elapsed: Duration) -> String {
+    let compact = format_duration_compact(elapsed);
+    if compact.is_empty() {
+        UNDER_A_SECOND.to_string()
+    } else {
+        compact
+    }
+}
+
+/// The permission question: the marker in the warning colour, the rest plain,
+/// and each backticked part (the command, the path) in the code style, so the
+/// thing being judged is what stands out rather than the whole line.
+fn prompt_question_line(description: &str) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        PROMPT_QUESTION_MARKER,
+        theme::warn().add_modifier(Modifier::BOLD),
+    )];
+    for (index, part) in description.split('`').enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        let style = if index % 2 == 1 {
+            theme::code()
+        } else {
+            Style::new()
+        };
+        spans.push(Span::styled(part.to_string(), style));
+    }
+    Line::from(spans)
 }
 
 /// A user turn in the transcript: the `> ` marker on the first row, every
@@ -934,8 +1048,14 @@ fn user_lines(text: &str) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn thinking_marker() -> Line<'static> {
-    Line::from(Span::styled("ⓘ thinking", theme::muted()))
+/// A folded thinking block: how long the model thought once it has moved on,
+/// `thinking` while it still is (or when a rebuilt block has no timing).
+fn thinking_marker(duration: Option<Duration>) -> Line<'static> {
+    let label = match duration {
+        Some(duration) => format!("ⓘ thought for {}", format_elapsed(duration)),
+        None => "ⓘ thinking".to_string(),
+    };
+    Line::from(Span::styled(label, theme::muted()))
 }
 
 fn tool_text_with(view: &ToolView, expand: bool) -> Text<'static> {
@@ -951,17 +1071,44 @@ fn tool_text_with(view: &ToolView, expand: bool) -> Text<'static> {
     if let Some(label) = status_label(view.status) {
         header.push(Span::styled(format!(" {label}"), glyph_style));
     }
-    if view.body.is_some() && view.collapsed && !expand {
+    // What the call came to: dim beside a success, in the failure's own
+    // colour beside a failure, since `exit 1` is the reason for the `✗`.
+    if let Some(note) = &view.result_note {
+        let style = if view.status == ToolStatus::Done {
+            theme::muted()
+        } else {
+            glyph_style
+        };
+        header.push(Span::styled(format!(" {note}"), style));
+    }
+    let folded = view.collapsed && !expand;
+    // A collapsed failure still shows why, on one row: the first error line
+    // of a failed command, or the first line of a tool's own error message.
+    let reason = view
+        .body
+        .as_deref()
+        .filter(|_| folded && matches!(view.status, ToolStatus::Failed | ToolStatus::TimedOut))
+        .and_then(|body| {
+            if tools::reports_failed_exit(body) {
+                error_line(body)
+            } else {
+                first_line(body)
+            }
+        });
+    // The fold mark promises more behind the row, so it is drawn only when
+    // there is: an empty result, or one whose only line is already the
+    // reason shown below, has nothing to expand.
+    let shown = usize::from(reason.is_some());
+    if folded
+        && view
+            .body
+            .as_deref()
+            .is_some_and(|body| meaningful_lines(body).nth(shown).is_some())
+    {
         header.push(Span::styled(FOLDED_MARK, theme::muted()));
     }
     let mut lines = vec![Line::from(header)];
-    // A collapsed failure still shows why, on one row: the line a developer
-    // opens the pager for is almost always the first one of the error.
-    if view.collapsed
-        && !expand
-        && matches!(view.status, ToolStatus::Failed | ToolStatus::TimedOut)
-        && let Some(reason) = view.body.as_deref().and_then(first_line)
-    {
+    if let Some(reason) = reason {
         lines.push(Line::from(vec![
             Span::styled(BODY_GUTTER, theme::muted()),
             Span::styled(reason.to_string(), theme::error()),
@@ -989,7 +1136,9 @@ fn tool_text_with(view: &ToolView, expand: bool) -> Text<'static> {
         } else {
             MAX_INLINE_BODY_LINES
         };
-        let (body_lines, hidden) = body_lines(body, diff, limit);
+        // The pager is where the raw text is read, so it keeps the diff's
+        // file headers; on screen the row above already names the file.
+        let (body_lines, hidden) = body_lines(body, diff, limit, expand);
         lines.extend(body_lines);
         if hidden > 0 {
             lines.push(more_lines(format!("… +{hidden} lines (Ctrl+O for all)")));
@@ -1001,38 +1150,161 @@ fn tool_text_with(view: &ToolView, expand: bool) -> Text<'static> {
 /// A tool body or a diff, one row per line up to `limit`, and how many lines
 /// were left out.
 ///
-/// A diff's lines are coloured by sign with the changed words picked out, and
-/// its hunk headers are cyan rather than the context lines' grey: they are
-/// where the change is, which is the first thing a reader wants. Anything else
-/// is grey. Tabs become spaces because ratatui drops control characters, which
+/// A diff's lines are coloured by sign with the changed words picked out,
+/// behind a dim gutter of line numbers; see [`diff_rows`]. Anything else is
+/// grey. Tabs become spaces because ratatui drops control characters, which
 /// flattened Go and Makefile indentation.
-fn body_lines(body: &str, diff: bool, limit: usize) -> (Vec<Line<'static>>, usize) {
+fn body_lines(
+    body: &str,
+    diff: bool,
+    limit: usize,
+    keep_file_headers: bool,
+) -> (Vec<Line<'static>>, usize) {
     // `edit` opens its result with "Successfully replaced in <path>:", which
     // the header above already says; the diff is the content.
     let body = match body.split_once('\n') {
         Some((first, rest)) if diff && first.starts_with(EDIT_RESULT_PREFIX) => rest,
         _ => body,
     };
+    // A gutter rather than an indent: it ties the body to the header above it
+    // at column 0, the way a block quote is marked.
+    let gutter = || Span::styled(BODY_GUTTER, theme::muted());
+    if diff {
+        let mut rows = diff_rows(body, keep_file_headers);
+        let hidden = rows.len().saturating_sub(limit);
+        rows.truncate(limit);
+        let lines = rows
+            .into_iter()
+            .map(|mut spans| {
+                spans.insert(0, gutter());
+                Line::from(spans)
+            })
+            .collect();
+        return (lines, hidden);
+    }
     let lines = body
         .lines()
         .take(limit)
         .map(|line| {
             let line = line.replace('\t', TAB_AS_SPACES);
-            // A gutter rather than an indent: it ties the body to the header
-            // above it at column 0, the way a block quote is marked.
-            let mut spans = vec![Span::styled(BODY_GUTTER, theme::muted())];
-            if !diff {
-                spans.push(Span::styled(line, theme::muted()));
-            } else if line.starts_with("@@ ") {
-                spans.push(Span::styled(line, theme::accent()));
-            } else {
-                spans.extend(highlight_diff_line(&line));
-            }
-            Line::from(spans)
+            Line::from(vec![gutter(), Span::styled(line, theme::muted())])
         })
         .collect();
     let hidden = body.lines().count().saturating_sub(limit);
     (lines, hidden)
+}
+
+/// A unified diff's rows, each line behind a dim line number: the old file's
+/// for a removed line, the new file's for an added or unchanged one, counted
+/// from the `@@ -a,b +c,d @@` header the hunk opens with. The header stays,
+/// dim, as the break between hunks.
+///
+/// The file headers (`--- a/x`, `+++ b/x`) are dropped unless
+/// `keep_file_headers`: the row above names the file. They are told from a
+/// removed line that happens to start `-- ` by position, since a header only
+/// ever sits outside a hunk, where no lines are left to count.
+fn diff_rows(body: &str, keep_file_headers: bool) -> Vec<Vec<Span<'static>>> {
+    let width = body
+        .lines()
+        .filter_map(Hunk::parse)
+        .map(|hunk| hunk.last_line_number().to_string().len())
+        .max()
+        .unwrap_or(0);
+    let number = |n: Option<u64>| {
+        let text = n.map(|n| n.to_string()).unwrap_or_default();
+        Span::styled(format!("{text:>width$} "), theme::muted())
+    };
+    let mut hunk: Option<Hunk> = None;
+    let mut rows = Vec::new();
+    for line in body.lines() {
+        let line = line.replace('\t', TAB_AS_SPACES);
+        if let Some(next) = Hunk::parse(&line) {
+            hunk = Some(next);
+            rows.push(vec![Span::styled(line, theme::muted())]);
+            continue;
+        }
+        match hunk.as_mut().filter(|hunk| !hunk.is_done()) {
+            Some(open) => {
+                let mut spans = vec![number(open.advance(&line))];
+                spans.extend(highlight_diff_line(&line));
+                rows.push(spans);
+            }
+            None if DIFF_FILE_HEADERS
+                .iter()
+                .any(|header| line.starts_with(header)) =>
+            {
+                if keep_file_headers {
+                    rows.push(highlight_diff_line(&line));
+                }
+            }
+            None => rows.push(highlight_diff_line(&line)),
+        }
+    }
+    rows
+}
+
+/// Where a diff is inside one hunk: the next line number on each side, and
+/// how many of the hunk's lines each side has left.
+struct Hunk {
+    new: u64,
+    new_left: u64,
+    old: u64,
+    old_left: u64,
+}
+
+impl Hunk {
+    /// The hunk a `@@ -a,b +c,d @@` header opens, or `None` for any other
+    /// line. A side with no count (`-a`) is one line long, as in `diff -u`.
+    fn parse(line: &str) -> Option<Self> {
+        let ranges = line.strip_prefix(HUNK_HEADER_PREFIX)?;
+        let mut sides = ranges.split_whitespace();
+        let (old, old_left) = Self::range(sides.next()?.strip_prefix('-')?)?;
+        let (new, new_left) = Self::range(sides.next()?.strip_prefix('+')?)?;
+        Some(Self {
+            new,
+            new_left,
+            old,
+            old_left,
+        })
+    }
+
+    /// `start,count` or `start` alone, which counts one.
+    fn range(text: &str) -> Option<(u64, u64)> {
+        match text.split_once(',') {
+            Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
+            None => Some((text.parse().ok()?, 1)),
+        }
+    }
+
+    /// The highest number this hunk's gutter shows, which sets its width.
+    fn last_line_number(&self) -> u64 {
+        (self.old + self.old_left).max(self.new + self.new_left)
+    }
+
+    /// Every line the header promised has been seen.
+    fn is_done(&self) -> bool {
+        self.old_left == 0 && self.new_left == 0
+    }
+
+    /// Step past `line`, returning the number its gutter shows: none for the
+    /// `\ No newline at end of file` marker, which is about the line before.
+    fn advance(&mut self, line: &str) -> Option<u64> {
+        if line.starts_with('\\') {
+            return None;
+        }
+        if line.starts_with('-') {
+            self.old_left = self.old_left.saturating_sub(1);
+            self.old += 1;
+            return Some(self.old - 1);
+        }
+        if !line.starts_with('+') {
+            self.old_left = self.old_left.saturating_sub(1);
+            self.old += 1;
+        }
+        self.new_left = self.new_left.saturating_sub(1);
+        self.new += 1;
+        Some(self.new - 1)
+    }
 }
 
 /// The dim italic row that says how much of a body was folded away.
@@ -1131,7 +1403,7 @@ fn plan_lines(plan: &PlanDisplay) -> Vec<Line<'static>> {
 /// count of what was cut. No pager hint: the prompt owns the keys while it is
 /// open, so Ctrl+O would not reach the pager.
 fn prompt_diff_lines(diff: &str) -> Vec<Line<'static>> {
-    let (mut lines, hidden) = body_lines(diff, true, MAX_PROMPT_DIFF_LINES);
+    let (mut lines, hidden) = body_lines(diff, true, MAX_PROMPT_DIFF_LINES, false);
     if hidden > 0 {
         lines.push(more_lines(format!("… {hidden} more lines")));
     }
@@ -1141,7 +1413,9 @@ fn prompt_diff_lines(diff: &str) -> Vec<Line<'static>> {
 /// Whether `body` is a unified diff: a hunk header or a file header line.
 fn is_unified_diff(body: &str) -> bool {
     body.lines().any(|line| {
-        line.starts_with("@@ ") || line.starts_with("diff --git ") || line.starts_with("+++ ")
+        line.starts_with(HUNK_HEADER_PREFIX)
+            || line.starts_with("diff --git ")
+            || line.starts_with("+++ ")
     })
 }
 
@@ -1173,6 +1447,28 @@ fn status_label(status: ToolStatus) -> Option<&'static str> {
 /// The first non-blank line of `text`.
 fn first_line(text: &str) -> Option<&str> {
     text.lines().map(str::trim).find(|line| !line.is_empty())
+}
+
+/// The lines of a command's output it printed itself: not blank, and not the
+/// status lines the tool appends (see `tools::is_annotation_line`).
+fn meaningful_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty() && !tools::is_annotation_line(line))
+}
+
+/// The line a failed command's output is best summed up by: the first that
+/// carries an [`ERROR_MARKERS`] word or pytest's `E` prefix, else its last
+/// line before the status trailer, which is where most tools say what went
+/// wrong.
+fn error_line(text: &str) -> Option<&str> {
+    meaningful_lines(text)
+        .find(|line| {
+            line.starts_with(PYTEST_ERROR_PREFIX)
+                || ERROR_MARKERS.iter().any(|marker| line.contains(marker))
+        })
+        .or_else(|| meaningful_lines(text).last())
+        .map(str::trim)
 }
 
 /// Render an open `/model` picker: a title naming the stage, then one row per

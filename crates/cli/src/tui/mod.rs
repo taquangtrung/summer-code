@@ -1162,6 +1162,7 @@ fn start_shell(state: &mut TuiState, command: &str) -> ShellJob {
         status: ToolStatus::Running,
         body: None,
         collapsed: false,
+        result_note: None,
     }));
     let cwd = std::path::PathBuf::from(&state.status.cwd);
     let handle = tokio::spawn(shell::run_shell(

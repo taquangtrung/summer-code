@@ -23,6 +23,15 @@ use crate::console::Console;
 use crate::policy::{savable, save_rule};
 
 // ========================================================================
+// Constants
+// ========================================================================
+
+/// The wrapper every `shell` call runs inside on Unix, `sh -c <command>`. A
+/// prompt describing one names the command alone; see [`describe`].
+const SH_PROGRAM: &str = "sh";
+const SH_COMMAND_FLAG: &str = "-c";
+
+// ========================================================================
 // Data Structures
 // ========================================================================
 
@@ -183,10 +192,20 @@ fn answer_of(key: &str, has_rule: bool, savable: bool) -> Answer {
 }
 
 /// What the agent is asking for, in a sentence a person can judge.
+///
+/// A `sh -c <command>` run is described as the command alone: the wrapper is
+/// on every `shell` call, so it told the reader nothing and pushed the part
+/// they had to judge to the right. Only that exact shape is unwrapped; any
+/// other use of `sh` is shown as it is.
 pub(crate) fn describe(request: &Request) -> String {
     match request {
         Request::Read(path) => format!("read `{}`", path.display()),
         Request::Write(path) => format!("write `{}`", path.display()),
+        Request::Exec { args, program }
+            if program == SH_PROGRAM && args.len() == 2 && args[0] == SH_COMMAND_FLAG =>
+        {
+            format!("run `{}`", args[1])
+        }
         Request::Exec { args, program } if args.is_empty() => format!("run `{program}`"),
         Request::Exec { args, program } => format!("run `{program} {}`", args.join(" ")),
         Request::Connect { host, port } => format!("connect to `{host}:{port}`"),
@@ -321,5 +340,24 @@ mod tests {
             describe(&Request::Listen { port: 8080 }),
             "listen on port 8080"
         );
+    }
+
+    #[test]
+    fn a_shell_run_is_described_by_its_command_alone() {
+        let exec = |program: &str, args: &[&str]| Request::Exec {
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+            program: program.into(),
+        };
+        assert_eq!(
+            describe(&exec("sh", &["-c", "pip install grpcio-testing"])),
+            "run `pip install grpcio-testing`"
+        );
+        // Any other shape keeps its wrapper: what runs is not just the last
+        // argument.
+        assert_eq!(
+            describe(&exec("sh", &["-e", "-c", "make"])),
+            "run `sh -e -c make`"
+        );
+        assert_eq!(describe(&exec("sh", &["build.sh"])), "run `sh build.sh`");
     }
 }

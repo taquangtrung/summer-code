@@ -11,9 +11,10 @@
 //!   rendered with ANSI colors intact. The driver runs it off the render path
 //!   and caches the output, so a slow command never stalls the UI.
 //!
-//! Whichever mode is configured, [`Statusline::render`] appends one more line
-//! under it: the session's editing mode (`auto`/`interactive`/`plan`), the
-//! fact Shift+Tab and `/mode` change that nothing else in the footer reports.
+//! Whichever mode is configured, [`Statusline::render`] appends the session's
+//! editing mode when it is not the default (`auto` or `plan`), the fact
+//! Shift+Tab and `/mode` change that nothing else in the footer reports, and
+//! drops whole segments, least needed first, when the row is too narrow.
 
 use std::io::Write;
 use std::process::{Child, Command, Stdio};
@@ -32,14 +33,29 @@ use crate::tui::view::format_context_tokens;
 
 /// The built-in statusline template: the model (with its reasoning effort,
 /// when one is set), the cwd's folder name, and context-window usage, joined
-/// by a muted `·`, then the editing mode and a `? help` hint.
+/// by a muted `·`, then the editing mode (when it is not the default) and a
+/// `? help` hint.
 pub const DEFAULT_STATUSLINE: &str = "{model}{effort} · {folder} · {ctx} · {mode} · ? help";
 
 /// Context-window use, in percent, past which the gauge turns to a warning.
 const CTX_WARN_PERCENT: f64 = 80.0;
 
-/// What joins the editing mode to the line before it.
-const MODE_SEPARATOR: &str = " · ";
+/// What separates the footer's segments, and joins the editing mode to the
+/// line before it. A segment is the unit [`fit`] drops.
+const SEPARATOR: &str = " · ";
+
+/// How early a segment is dropped when the footer does not fit, highest
+/// first. The model and the context gauge go last: they are what the footer is
+/// for. The mode goes after them only because it is shown at all only when it
+/// changes what runs unasked. `? help` is a pointer the welcome screen gives
+/// too, the effort and token count are details of the model, and the folder is
+/// the one fact the terminal's own title or prompt usually already shows.
+const DROP_FOLDER: u8 = 5;
+const DROP_DETAIL: u8 = 4;
+const DROP_HINT: u8 = 3;
+const DROP_MODE: u8 = 2;
+const DROP_CTX: u8 = 1;
+const DROP_NEVER: u8 = 0;
 
 /// Reported in the stdin context as `version`.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -88,6 +104,13 @@ struct CommandLine {
 enum Segment {
     Literal(String),
     Variable(Variable),
+}
+
+/// One whole segment of the rendered footer, between separators, and how
+/// early it is dropped when the row is too narrow.
+struct Piece {
+    drop_rank: u8,
+    spans: Vec<Span<'static>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,36 +177,56 @@ impl Statusline {
         }
     }
 
-    /// Render the statusline against the live [`Status`]: the configured line
-    /// (template segments, or the command's cached output), with the editing
-    /// mode at its end on the same row.
-    pub fn render(&self, status: &Status) -> Text<'static> {
-        let (mut text, shows_mode) = match &self.mode {
+    /// Render the statusline against the live [`Status`], fitted to `width`
+    /// columns: the configured line (template segments, or the command's
+    /// cached output), with a non-default editing mode at its end on the same
+    /// row.
+    ///
+    /// **Whole segments are dropped, never half of one.** Clipped at the
+    /// edge, a 60-column footer ended `· intera`, a word that names nothing,
+    /// and lost `? help` with it. See [`DROP_FOLDER`] for the order.
+    pub fn render(&self, status: &Status, width: u16) -> Text<'static> {
+        let (mut pieces, shows_mode) = match &self.mode {
             Mode::BuiltIn(segments) => (
-                render_segments(segments, status),
+                template_pieces(segments, status),
                 segments
                     .iter()
                     .any(|segment| matches!(segment, Segment::Variable(Variable::Mode))),
             ),
-            Mode::Command(line) => (
-                line.output.as_deref().map(parse_ansi).unwrap_or_default(),
-                false,
-            ),
-        };
-        if shows_mode {
-            return text;
-        }
-        match text.lines.first_mut() {
-            Some(line) => {
-                if !line.spans.is_empty() {
-                    line.spans
-                        .push(Span::styled(MODE_SEPARATOR, theme::muted()));
-                }
-                line.spans.extend(mode_spans(status));
+            Mode::Command(line) => {
+                let spans = line
+                    .output
+                    .as_deref()
+                    .map(parse_ansi)
+                    .and_then(|text| text.lines.into_iter().next())
+                    .map(|line| line.spans)
+                    .unwrap_or_default();
+                (
+                    vec![Piece {
+                        drop_rank: DROP_NEVER,
+                        spans,
+                    }],
+                    false,
+                )
             }
-            None => text.lines.push(Line::from(mode_spans(status))),
+        };
+        if !shows_mode {
+            let (mode, style) = mode_span(status);
+            pieces.push(Piece {
+                drop_rank: DROP_MODE,
+                spans: vec![Span::styled(mode, style)],
+            });
         }
-        text
+        pieces.retain(|piece| piece.spans.iter().any(|span| !span.content.is_empty()));
+        fit(&mut pieces, usize::from(width));
+        let mut spans = Vec::new();
+        for (index, piece) in pieces.into_iter().enumerate() {
+            if index > 0 {
+                spans.push(Span::styled(SEPARATOR, theme::muted()));
+            }
+            spans.extend(piece.spans);
+        }
+        Text::from(Line::from(spans))
     }
 }
 
@@ -197,44 +240,93 @@ impl Default for Statusline {
     }
 }
 
-fn render_segments(segments: &[Segment], status: &Status) -> Text<'static> {
-    let mut spans: Vec<Span<'static>> = Vec::new();
+/// A template's rendered segments, cut into [`Piece`]s at each separator.
+///
+/// Cut at the rendered text rather than at the template's segments, because
+/// a variable can carry its own separator: `{effort}` renders ` · xhigh` so
+/// that, when it is off, `{model}{effort}` leaves no dangling one.
+fn template_pieces(segments: &[Segment], status: &Status) -> Vec<Piece> {
+    let empty = || Piece {
+        drop_rank: DROP_HINT,
+        spans: Vec::new(),
+    };
+    let mut pieces = vec![empty()];
+    // Whether the piece being built holds a variable yet: one that does is
+    // ranked by its variables, kept as long as the longest-kept of them, and
+    // one of literal text alone (`? help`) is a hint.
+    let mut ranked = false;
     for segment in segments {
-        match segment {
-            Segment::Literal(text) => spans.push(Span::styled(text.clone(), theme::muted())),
+        let (value, style, rank) = match segment {
+            Segment::Literal(text) => (text.clone(), theme::muted(), None),
             Segment::Variable(variable) => {
                 let (value, style) = variable.render(status);
-                spans.push(Span::styled(value, style));
+                (value, style, Some(variable.drop_rank()))
             }
+        };
+        for (index, part) in value.split(SEPARATOR).enumerate() {
+            if index > 0 {
+                pieces.push(empty());
+                ranked = false;
+            }
+            if part.is_empty() {
+                continue;
+            }
+            let piece = pieces.last_mut().expect("starts with one piece");
+            if let Some(rank) = rank {
+                piece.drop_rank = if ranked {
+                    piece.drop_rank.min(rank)
+                } else {
+                    rank
+                };
+                ranked = true;
+            }
+            piece.spans.push(Span::styled(part.to_string(), style));
         }
     }
-    Text::from(Line::from(spans))
+    pieces
 }
 
-/// The session's editing mode (`auto`, `interactive`, `plan`), at the end of
-/// the footer.
-///
-/// Appended by [`Statusline::render`] whichever mode the statusline itself is
-/// in, because a command statusline takes over the line's content, not the
-/// fact of which tools run unasked: losing sight of the mode because the
-/// footer was customized would be the one change Shift+Tab makes that nothing
-/// else on screen reports. Accented only when it is not the default, since
-/// `auto` and `plan` are the modes that change what a turn may do.
-fn mode_spans(status: &Status) -> Vec<Span<'static>> {
-    let (mode, style) = mode_span(status);
-    vec![Span::styled(mode, style)]
+/// Drop whole pieces, highest [`Piece::drop_rank`] first and the rightmost of
+/// a tie first, until what is left fits `width`. The last piece is always
+/// kept, clipped if it must be, so the footer is never blank.
+fn fit(pieces: &mut Vec<Piece>, width: usize) {
+    let separator = Span::raw(SEPARATOR).width();
+    let line_width = |pieces: &[Piece]| -> usize {
+        let content: usize = pieces
+            .iter()
+            .flat_map(|piece| &piece.spans)
+            .map(Span::width)
+            .sum();
+        content + separator * pieces.len().saturating_sub(1)
+    };
+    while pieces.len() > 1 && line_width(pieces) > width {
+        let Some(index) = pieces
+            .iter()
+            .enumerate()
+            .max_by_key(|(index, piece)| (piece.drop_rank, *index))
+            .map(|(index, _)| index)
+        else {
+            break;
+        };
+        pieces.remove(index);
+    }
 }
 
 /// The editing mode's text and style, shared by the `{mode}` variable and the
 /// mode appended to a line that has no `{mode}` of its own.
+///
+/// **Empty for the default mode.** `interactive` on every footer of every
+/// session was a word to read past; the mode is worth the room only when it
+/// changes what a turn may do, and then it is accented. Appended by
+/// [`Statusline::render`] whichever mode the statusline itself is in, because
+/// a command statusline takes over the line's content, not the fact of which
+/// tools run unasked.
 fn mode_span(status: &Status) -> (String, Style) {
     let mode = status.execution_mode;
-    let style = if mode == crate::mode::ExecutionMode::Interactive {
-        theme::secondary()
-    } else {
-        theme::accent()
-    };
-    (mode.as_str().to_string(), style)
+    if mode == crate::mode::ExecutionMode::Interactive {
+        return (String::new(), theme::secondary());
+    }
+    (mode.as_str().to_string(), theme::accent())
 }
 
 // ========================================================================
@@ -253,6 +345,18 @@ impl Variable {
             "model" => Some(Self::Model),
             "tokens" => Some(Self::Tokens),
             _ => None,
+        }
+    }
+
+    /// How early a segment showing this variable is dropped from a footer too
+    /// narrow for it; see [`DROP_FOLDER`].
+    fn drop_rank(self) -> u8 {
+        match self {
+            Self::Cwd | Self::Folder => DROP_FOLDER,
+            Self::Effort | Self::Tokens => DROP_DETAIL,
+            Self::Mode => DROP_MODE,
+            Self::Ctx => DROP_CTX,
+            Self::Model => DROP_NEVER,
         }
     }
 
@@ -677,6 +781,9 @@ fn folder_name(path: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A footer wide enough that nothing is dropped.
+    const WIDE: u16 = u16::MAX;
+
     /// **Haiku, because these tests are about rendering a 200K window**, and a
     /// genuinely-200K model keeps each assertion saying what it means.
     fn status() -> Status {
@@ -716,13 +823,13 @@ mod tests {
 
     #[test]
     fn the_builtin_default_renders_every_value() {
-        let rendered = Statusline::default().render(&status()).to_string();
+        let rendered = Statusline::default().render(&status(), WIDE).to_string();
         // status() is claude-haiku-4-5 (200k window) at xhigh effort with 47k
         // context tokens in play: 47_000 / 200_000 = 23.5%, the shape the
         // statusline exists to surface.
         assert_eq!(
             rendered,
-            "claude-haiku-4-5 · xhigh · repo · 23.5% ctx (200K) · interactive · ? help"
+            "claude-haiku-4-5 · xhigh · repo · 23.5% ctx (200K) · ? help"
         );
     }
 
@@ -750,33 +857,28 @@ mod tests {
         // the common case.
         let mut status = status();
         status.effort = None;
-        let rendered = Statusline::default().render(&status).to_string();
+        let rendered = Statusline::default().render(&status, WIDE).to_string();
         assert_eq!(
             rendered,
-            "claude-haiku-4-5 · repo · 23.5% ctx (200K) · interactive · ? help"
+            "claude-haiku-4-5 · repo · 23.5% ctx (200K) · ? help"
         );
     }
 
     #[test]
-    fn the_editing_mode_is_always_on_the_footer_and_never_twice() {
-        // The mode is the one fact that changes what runs unasked, so a
-        // customized footer must not lose sight of it: a template without
-        // `{mode}` gets it appended, one with `{mode}` shows it once. The
-        // non-default modes are the ones accented. Each name is the one
-        // `/mode` and Shift+Tab accept.
-        for (mode, name, style) in [
-            (crate::mode::ExecutionMode::Auto, "auto", theme::accent()),
-            (
-                crate::mode::ExecutionMode::Interactive,
-                "interactive",
-                theme::secondary(),
-            ),
-            (crate::mode::ExecutionMode::Plan, "plan", theme::accent()),
+    fn a_mode_that_changes_what_runs_is_on_the_footer_once_and_the_default_is_not() {
+        // `auto` and `plan` change what runs unasked, so a customized footer
+        // must not lose sight of them: a template without `{mode}` gets the
+        // mode appended, one with `{mode}` shows it once, accented. The
+        // default says nothing a reader acts on, so it is left off. Each name
+        // is the one `/mode` and Shift+Tab accept.
+        for (mode, name) in [
+            (crate::mode::ExecutionMode::Auto, "auto"),
+            (crate::mode::ExecutionMode::Plan, "plan"),
         ] {
             let mut status = status();
             status.execution_mode = mode;
             for template in [DEFAULT_STATUSLINE, "{model}"] {
-                let text = Statusline::from_template(template).render(&status);
+                let text = Statusline::from_template(template).render(&status, WIDE);
                 assert_eq!(text.lines.len(), 1, "one footer row");
                 let rendered = text.lines[0].to_string();
                 assert_eq!(rendered.matches(name).count(), 1, "{rendered}");
@@ -785,9 +887,50 @@ mod tests {
                     .iter()
                     .find(|span| span.content == name)
                     .expect("the mode has its own span");
-                assert_eq!(span.style, style);
+                assert_eq!(span.style, theme::accent());
             }
         }
+        for template in [DEFAULT_STATUSLINE, "{model}"] {
+            let rendered = Statusline::from_template(template)
+                .render(&status(), WIDE)
+                .to_string();
+            assert!(!rendered.contains("interactive"), "{rendered}");
+            assert!(
+                !rendered.ends_with(SEPARATOR),
+                "no dangling separator: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_narrow_footer_drops_whole_segments_least_needed_first() {
+        // At 60 columns the footer was clipped to `... · intera`. Each width
+        // here is one segment short of the line before it, and what is left
+        // is always whole: the folder goes first, the model and gauge last.
+        let mut status = status();
+        status.execution_mode = crate::mode::ExecutionMode::Auto;
+        let line = Statusline::default();
+        let full = "claude-haiku-4-5 · xhigh · repo · 23.5% ctx (200K) · auto · ? help";
+        let steps = [
+            full,
+            "claude-haiku-4-5 · xhigh · 23.5% ctx (200K) · auto · ? help",
+            "claude-haiku-4-5 · 23.5% ctx (200K) · auto · ? help",
+            "claude-haiku-4-5 · 23.5% ctx (200K) · auto",
+            "claude-haiku-4-5 · 23.5% ctx (200K)",
+            "claude-haiku-4-5",
+        ];
+        let width = |text: &str| u16::try_from(text.chars().count()).unwrap();
+        for pair in steps.windows(2) {
+            assert_eq!(line.render(&status, width(pair[0])).to_string(), pair[0]);
+            // One column fewer cannot hold it, so the next segment goes.
+            assert_eq!(
+                line.render(&status, width(pair[0]) - 1).to_string(),
+                pair[1]
+            );
+        }
+        // The last segment stays, clipped by the frame, rather than leaving
+        // the footer blank.
+        assert_eq!(line.render(&status, 4).to_string(), "claude-haiku-4-5");
     }
 
     #[test]
@@ -795,10 +938,7 @@ mod tests {
         let mut status = status();
         status.cwd = "/home/dev/work/summer-code".into();
         let line = Statusline::from_template("{folder}");
-        assert_eq!(
-            line.render(&status).to_string(),
-            "summer-code · interactive"
-        );
+        assert_eq!(line.render(&status, WIDE).to_string(), "summer-code");
     }
 
     #[test]
@@ -876,11 +1016,13 @@ mod tests {
         let mut line = Statusline::from_command("anything".into(), ShellSpec::platform_default());
         // Before the command's first output, the mode is all the footer has:
         // the mode is footer chrome, not the command's to print.
-        assert_eq!(line.render(&status()).to_string(), "interactive");
+        let mut auto = status();
+        auto.execution_mode = crate::mode::ExecutionMode::Auto;
+        assert_eq!(line.render(&auto, WIDE).to_string(), "auto");
         line.set_output("on main · 2 files".into());
         assert_eq!(
-            line.render(&status()).to_string(),
-            "on main · 2 files · interactive"
+            line.render(&auto, WIDE).to_string(),
+            "on main · 2 files · auto"
         );
     }
 
@@ -1005,7 +1147,7 @@ mod tests {
             context_window: None,
             cwd: "/app".into(),
         };
-        let text = line.render(&status);
-        assert_eq!(text.to_string(), "claude-3-5-sonnet | 1.5k · interactive");
+        let text = line.render(&status, WIDE);
+        assert_eq!(text.to_string(), "claude-3-5-sonnet | 1.5k");
     }
 }

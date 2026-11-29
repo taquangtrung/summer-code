@@ -103,6 +103,7 @@ fn the_progress_line_shows_thinking_and_realtime_token_counts() {
     state.transcript.push(crate::tui::state::Item::Thinking {
         text: "planning next step".into(),
         collapsed: true,
+        duration: None,
     });
     state.turn_uploaded_tokens = 1500;
     state.turn_downloaded_tokens = 80;
@@ -332,6 +333,7 @@ fn a_tab_indented_body_keeps_its_indentation() {
         status: ToolStatus::Done,
         body: Some("all:\n\tcargo build".into()),
         collapsed: false,
+        result_note: None,
     };
     let rendered: String = tool_text_with(&view, false)
         .lines
@@ -524,6 +526,7 @@ fn a_long_tool_body_folds_on_screen_and_unfolds_in_the_pager() {
         status: ToolStatus::Done,
         body: Some((1..=50).map(|n| format!("line {n}\n")).collect()),
         collapsed: false,
+        result_note: None,
     };
     let screen = tool_text_with(&view, false).to_string();
     assert!(
@@ -567,8 +570,11 @@ fn a_prompt_diff_marks_the_changed_word_and_caps_its_length() {
     let before: String = (1..=60).map(|n| format!("line {n}\n")).collect();
     let after = before.replace("line 2\n", "line two\n");
     let lines = prompt_diff_lines(&tools::hunk_diff(&before, &after));
+    // The hunk header is a quiet break between hunks; the change is what is
+    // coloured.
     let header = &lines[0].spans[1];
-    assert_eq!(header.style.fg, Some(Color::Cyan), "{header:?}");
+    assert_eq!(header.content, "@@ -1,5 +1,5 @@");
+    assert_eq!(header.style, theme::muted(), "{header:?}");
     let marked: Vec<&Span<'_>> = lines
         .iter()
         .flat_map(|line| &line.spans)
@@ -708,6 +714,7 @@ fn the_detail_pager_shows_thinking_and_tool_bodies_expanded() {
     state.transcript.push(crate::tui::state::Item::Thinking {
         text: "the model reasoned here".into(),
         collapsed: true,
+        duration: None,
     });
     state
         .transcript
@@ -718,6 +725,7 @@ fn the_detail_pager_shows_thinking_and_tool_bodies_expanded() {
             status: crate::tui::state::ToolStatus::Done,
             body: Some("fn main() {}".into()),
             collapsed: true,
+            result_note: None,
         }));
     state.detail = Some(crate::tui::state::Detail::default());
     let input = InputEditor::new();
@@ -745,6 +753,7 @@ fn the_detail_pager_shows_thinking_and_tool_bodies_expanded() {
             state.transcript.first(),
             Some(crate::tui::state::Item::Thinking {
                 collapsed: true,
+                duration: None,
                 ..
             })
         ),
@@ -785,8 +794,10 @@ fn an_idle_turn_renders_the_editable_prompt() {
 #[test]
 fn the_status_footer_is_one_row_holding_the_statusline_and_the_mode() {
     // One footer row: the session facts and the editing mode share it, so a
-    // short frame never has to choose between them.
+    // short frame never has to choose between them. `auto`, since the default
+    // mode is not shown.
     let mut state = crate::tui::state::TuiState::new(status());
+    state.status.execution_mode = crate::mode::ExecutionMode::Auto;
     let input = InputEditor::new();
     for height in [8, 3] {
         let mut terminal = Terminal::new(TestBackend::new(60, height)).unwrap();
@@ -802,7 +813,7 @@ fn the_status_footer_is_one_row_holding_the_statusline_and_the_mode() {
             .collect();
         let last = rows.last().expect("a footer row");
         assert!(
-            last.contains("mock") && last.contains("interactive"),
+            last.contains("mock") && last.contains("auto"),
             "the last row carries both: {rows:?}"
         );
     }
@@ -1282,12 +1293,14 @@ fn a_finished_tools_body_is_hidden_until_expanded() {
         status: ToolStatus::Done,
         body: Some("secret body".into()),
         collapsed: true,
+        result_note: None,
     };
     let text = item_text_with(&Item::Tool(view), false).to_string();
     assert!(!text.contains("secret body"), "collapsed hides the body");
 
     let mut expanded = ToolView {
         collapsed: false,
+        result_note: None,
         ..ToolView {
             call: CallId::new("c".into()),
             name: "read".into(),
@@ -1295,6 +1308,7 @@ fn a_finished_tools_body_is_hidden_until_expanded() {
             status: ToolStatus::Done,
             body: Some("secret body".into()),
             collapsed: true,
+            result_note: None,
         }
     };
     expanded.collapsed = false;
@@ -1311,6 +1325,7 @@ fn a_collapsed_tool_with_a_body_hints_at_ctrl_o() {
         status: ToolStatus::Done,
         body: Some("secret body".into()),
         collapsed: true,
+        result_note: None,
     };
     assert!(
         item_text_with(&Item::Tool(hidden), false)
@@ -1321,6 +1336,7 @@ fn a_collapsed_tool_with_a_body_hints_at_ctrl_o() {
 
     let expanded = ToolView {
         collapsed: false,
+        result_note: None,
         ..ToolView {
             call: CallId::new("c".into()),
             name: "read".into(),
@@ -1328,6 +1344,7 @@ fn a_collapsed_tool_with_a_body_hints_at_ctrl_o() {
             status: ToolStatus::Done,
             body: Some("secret body".into()),
             collapsed: true,
+            result_note: None,
         }
     };
     assert!(
@@ -1344,6 +1361,7 @@ fn a_collapsed_tool_with_a_body_hints_at_ctrl_o() {
         status: ToolStatus::Running,
         body: None,
         collapsed: true,
+        result_note: None,
     };
     assert!(
         !item_text_with(&Item::Tool(no_body), false)
@@ -1362,6 +1380,7 @@ fn a_timed_out_tool_reads_as_a_failure_not_as_running() {
         status: ToolStatus::Running,
         body: None,
         collapsed: true,
+        result_note: None,
     };
     let timed_out = ToolView {
         status: ToolStatus::TimedOut,
@@ -1372,6 +1391,7 @@ fn a_timed_out_tool_reads_as_a_failure_not_as_running() {
             status: ToolStatus::Running,
             body: None,
             collapsed: true,
+            result_note: None,
         }
     };
     let running_style = item_text_with(&Item::Tool(running), false).lines[0].spans[0].style;
@@ -1520,6 +1540,7 @@ fn a_tool_body_is_reachable_once_expanded() {
         status: ToolStatus::Denied,
         body: Some("a remembered rule denies this".into()),
         collapsed: true,
+        result_note: None,
     };
     assert!(
         !tool_text_with(&view, false)
@@ -1530,6 +1551,7 @@ fn a_tool_body_is_reachable_once_expanded() {
 
     let expanded = ToolView {
         collapsed: false,
+        result_note: None,
         ..view
     };
     assert!(
@@ -1763,6 +1785,7 @@ fn tool(status: ToolStatus, body: Option<&str>) -> Item {
         status,
         body: body.map(str::to_string),
         collapsed: true,
+        result_note: None,
     })
 }
 
@@ -1827,8 +1850,135 @@ fn an_edit_diff_opens_on_the_hunk_not_on_the_confirmation() {
         status: ToolStatus::Done,
         body: Some("Successfully replaced in src/a.rs:\n@@ -1 +1 @@\n-old\n+new".into()),
         collapsed: false,
+        result_note: None,
     });
     let rendered = item_text_with(&edit, false).to_string();
     assert!(!rendered.contains("Successfully replaced"), "{rendered}");
     assert!(rendered.contains("@@ -1 +1 @@"), "{rendered}");
+}
+
+#[test]
+fn a_failed_command_reads_as_one_with_its_code_and_error_line() {
+    // `[exit status 1]` under an `Ok` outcome rendered as a green, folded
+    // `✓`: the failure was invisible until opened.
+    let mut state = crate::tui::state::TuiState::new(status());
+    let call = CallId::new("c".into());
+    for event in [
+        engine::UiEvent::ToolStarted {
+            call: call.clone(),
+            name: "shell".into(),
+            args: serde_json::json!({"command": "pytest -q"}),
+        },
+        engine::UiEvent::ToolFinished {
+            call,
+            outcome: journal::Outcome::Ok {
+                content: "F.\n=== FAILURES ===\nE   AssertionError: got 99\n1 failed in 2s\n[exit status 1]"
+                    .into(),
+            },
+        },
+    ] {
+        reduce(&mut state, event);
+    }
+    let lines = item_text_with(&state.transcript[0], false).lines;
+    let row = &lines[0];
+    assert!(
+        row.to_string().starts_with("✗ shell pytest -q exit 1"),
+        "{row}"
+    );
+    assert_eq!(row.spans[0].style, theme::error(), "the failure glyph");
+    assert_eq!(lines.len(), 2, "the row, then the line that says why");
+    assert_eq!(
+        lines[1].to_string(),
+        format!("{BODY_GUTTER}E   AssertionError: got 99"),
+        "the marked error line, not the first line of output"
+    );
+}
+
+#[test]
+fn an_edit_diff_numbers_its_lines_and_drops_the_file_header() {
+    let edit = Item::Tool(ToolView {
+        call: CallId::new("c".into()),
+        name: EDIT_TOOL.into(),
+        args_summary: "server.py".into(),
+        status: ToolStatus::Done,
+        body: Some(
+            "--- a/server.py\n+++ b/server.py\n@@ -9,3 +9,3 @@\n  keep\n--- sql comment\n+ new\n  tail"
+                .into(),
+        ),
+        collapsed: false,
+        result_note: None,
+    });
+    let rows: Vec<String> = item_text_with(&edit, false)
+        .lines
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    // Removed lines count on the old side, added and context lines on the
+    // new; a removed line that starts `--` is still a line, not a header.
+    assert_eq!(
+        rows[1..],
+        [
+            "│ @@ -9,3 +9,3 @@",
+            "│  9   keep",
+            "│ 10 --- sql comment",
+            "│ 10 + new",
+            "│ 11   tail",
+        ]
+    );
+    let pager = item_text_with(&edit, true).to_string();
+    assert!(
+        pager.contains("+++ b/server.py"),
+        "the pager keeps it: {pager}"
+    );
+}
+
+#[test]
+fn a_finished_turn_closes_on_one_line_of_what_it_took() {
+    let summary = Item::TurnSummary(crate::tui::state::TurnSummary {
+        edits: 1,
+        elapsed: std::time::Duration::from_secs(34),
+        failed_commands: 2,
+        finished: true,
+        tokens: 101_840,
+    });
+    let line = &item_text_with(&summary, false).lines[0];
+    assert_eq!(
+        line.to_string(),
+        "done in 34s · 101.8k tokens · 1 edit · 2 failed commands"
+    );
+    let failed = line.spans.last().expect("a span");
+    assert_eq!(
+        failed.style,
+        theme::error(),
+        "the one fact that asks for something"
+    );
+}
+
+#[test]
+fn a_reply_opening_on_blank_lines_keeps_the_one_row_rhythm() {
+    // The delta began `\n\n`, which drew three blank rows above the reply.
+    let transcript = vec![
+        tool(ToolStatus::Done, None),
+        Item::Assistant("\n\n".into()),
+        tool(ToolStatus::Done, None),
+        Item::Assistant("\n\nFixed it.\n\n".into()),
+    ];
+    let rows: Vec<String> = transcript_text(&transcript, false)
+        .lines
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        rows,
+        ["✓ shell cargo test", "✓ shell cargo test", "", "Fixed it."]
+    );
+}
+
+#[test]
+fn a_permission_question_shows_the_command_in_the_code_style() {
+    let line = prompt_question_line("run `pip install x`");
+    assert_eq!(line.to_string(), "summer: run pip install x");
+    assert_eq!(line.spans[0].style.fg, Some(Color::Yellow), "the marker");
+    assert_eq!(line.spans[1].style, Style::new(), "the verb is plain");
+    assert_eq!(line.spans[2].style, theme::code(), "the command");
 }

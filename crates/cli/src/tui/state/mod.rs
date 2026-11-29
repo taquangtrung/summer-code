@@ -9,9 +9,10 @@ use std::collections::HashMap;
 
 use std::time::{Duration, Instant};
 
-use engine::UiEvent;
+use engine::{Stop, UiEvent};
 use journal::{CallId, Outcome, Usage};
 use provider::{CopilotModel, Effort, ProviderId, ProviderProfile};
+use tools::{COMMAND_TOOLS, failed_exit_code, is_annotation_line, reports_failed_exit};
 
 use crate::mode::ExecutionMode;
 use crate::tui::shell::strip_shell_context;
@@ -47,6 +48,13 @@ const SECS_PER_YEAR: u64 = 86400 * 365;
 /// The tool whose arguments are the agent's plan.
 const PLAN_TOOL: &str = "plan";
 
+/// The most characters a tool row's argument summary keeps.
+const ARGS_SUMMARY_LIMIT: usize = 60;
+
+/// What `grep` searches when its call names no path: the whole tree, which is
+/// what `rg` is handed in that case.
+const GREP_DEFAULT_PATH: &str = ".";
+
 // ========================================================================
 // Data Structures
 // ========================================================================
@@ -81,6 +89,13 @@ pub struct TuiState {
     /// line at the tail of the conversation area. `Some` only while streaming;
     /// cleared when the turn ends or fails.
     pub turn_started_at: Option<Instant>,
+    /// The session's billed tokens when the in-flight turn started, so the
+    /// end-of-turn line can say what this turn added. `Usage` reports only the
+    /// last model round, and a turn of many rounds costs all of them.
+    pub turn_start_tokens: u64,
+    /// When the thinking block at the tail of the transcript began, so it can
+    /// say how long it took once the model moves on. `None` outside one.
+    pub thinking_started_at: Option<Instant>,
     /// Estimated or reported tokens uploaded (input + cache) for the current turn.
     pub turn_uploaded_tokens: u64,
     /// Estimated or reported tokens downloaded/generated for the current turn.
@@ -314,11 +329,35 @@ pub enum Item {
     /// Assistant text, growing on `TextDelta`.
     Assistant(String),
     /// A thinking block. Collapsed by default: it is provenance, not the answer.
-    Thinking { text: String, collapsed: bool },
+    /// `duration` is how long the model thought, set once the block ends;
+    /// `None` while it is still growing, and for a block rebuilt from a
+    /// journal, which records no timing.
+    Thinking {
+        text: String,
+        collapsed: bool,
+        duration: Option<Duration>,
+    },
     /// One tool call's view, from `ToolStarted` to `ToolFinished`.
     Tool(ToolView),
     /// A turn-level failure (a `Failed` event), rendered inline.
     Error(String),
+    /// What a finished turn took, closing it in the transcript.
+    TurnSummary(TurnSummary),
+}
+
+/// The one dim line that ends a turn: how long it ran, what it cost, and the
+/// counts a developer checks first (did it change files, did anything fail).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnSummary {
+    /// Edits that landed this turn.
+    pub edits: usize,
+    pub elapsed: Duration,
+    /// Commands that exited non-zero, were killed, or timed out this turn.
+    pub failed_commands: usize,
+    /// The turn ended as `Done`, rather than cancelled or stopped short.
+    pub finished: bool,
+    /// Billed tokens this turn added to the session.
+    pub tokens: u64,
 }
 
 /// The view of one tool call across its lifecycle.
@@ -332,6 +371,11 @@ pub struct ToolView {
     /// The outcome's content or message, once the call finished.
     pub body: Option<String>,
     pub collapsed: bool,
+    /// What the finished call came to, in a few words (`1 match`, `40 lines`,
+    /// `exit 1`), so the row answers it without being expanded. Worked out
+    /// once when the call finishes rather than on every redraw, since that
+    /// means counting the lines of a body that can be a whole file.
+    pub result_note: Option<String>,
 }
 
 /// Where a tool call is in its lifecycle. Mirrors [`Outcome`] with a `Running`
@@ -563,6 +607,8 @@ impl TuiState {
             context_budget: None,
             streaming: false,
             turn_started_at: None,
+            turn_start_tokens: 0,
+            thinking_started_at: None,
             turn_uploaded_tokens: 0,
             turn_downloaded_tokens: 0,
             streaming_output_chars: 0,
@@ -759,6 +805,7 @@ pub fn rebuild_transcript(records: &[journal::Record]) -> Vec<Item> {
                         journal::Block::Thinking(thinking) => transcript.push(Item::Thinking {
                             text: thinking.text.clone(),
                             collapsed: true,
+                            duration: None,
                         }),
                         // Rendered from the ToolCall/ToolResult events instead;
                         // see the doc comment.
@@ -773,6 +820,7 @@ pub fn rebuild_transcript(records: &[journal::Record]) -> Vec<Item> {
                 status: ToolStatus::Running,
                 body: None,
                 collapsed: true,
+                result_note: None,
             })),
             journal::RecordKind::ToolResult(result) => {
                 // The newest still-open view for this call: a call id appearing
@@ -783,9 +831,7 @@ pub fn rebuild_transcript(records: &[journal::Record]) -> Vec<Item> {
                         && view.call == result.call
                         && view.status == ToolStatus::Running
                     {
-                        let (status, body) = tool_outcome(&result.outcome);
-                        view.status = status;
-                        view.body = body;
+                        finish_tool(view, &result.outcome);
                         break;
                     }
                 }
@@ -814,8 +860,12 @@ pub fn rebuild_transcript(records: &[journal::Record]) -> Vec<Item> {
 /// message; `ToolStarted` pushes a running tool; `ToolFinished` sets its outcome;
 /// `Usage` updates the status totals; `TurnEnded`/`Failed` end streaming.
 pub fn reduce(state: &mut TuiState, event: UiEvent) {
+    if !matches!(event, UiEvent::ThinkingDelta { .. }) {
+        close_thinking(state);
+    }
     match event {
         UiEvent::TurnStarted { user } => {
+            state.turn_start_tokens = state.status.total_tokens;
             state.turn_uploaded_tokens = state
                 .status
                 .context_tokens
@@ -845,10 +895,14 @@ pub fn reduce(state: &mut TuiState, event: UiEvent) {
                 .max(state.turn_downloaded_tokens);
             match state.transcript.last_mut() {
                 Some(Item::Thinking { text: buf, .. }) => buf.push_str(&text),
-                _ => state.transcript.push(Item::Thinking {
-                    text,
-                    collapsed: true,
-                }),
+                _ => {
+                    state.thinking_started_at = Some(Instant::now());
+                    state.transcript.push(Item::Thinking {
+                        text,
+                        collapsed: true,
+                        duration: None,
+                    });
+                }
             }
         }
         // The provider discarded the partial turn and re-sent it whole. The UI
@@ -883,6 +937,7 @@ pub fn reduce(state: &mut TuiState, event: UiEvent) {
                 status: ToolStatus::Running,
                 body: None,
                 collapsed,
+                result_note: None,
             }));
         }
         UiEvent::ToolFinished { call, outcome } => {
@@ -890,9 +945,7 @@ pub fn reduce(state: &mut TuiState, event: UiEvent) {
                 if let Item::Tool(view) = item
                     && view.call == call
                 {
-                    let (status, body) = tool_outcome(&outcome);
-                    view.status = status;
-                    view.body = body;
+                    finish_tool(view, &outcome);
                     break;
                 }
             }
@@ -911,7 +964,9 @@ pub fn reduce(state: &mut TuiState, event: UiEvent) {
         // The totals on `Usage` already include this; what the vector adds is
         // the ability to say how much of the bill was delegated.
         UiEvent::Delegated { usage } => state.delegated.push(usage),
-        UiEvent::TurnEnded { .. } => {
+        UiEvent::TurnEnded { stop } => {
+            let summary = turn_summary(state, stop == Stop::Done);
+            state.transcript.push(Item::TurnSummary(summary));
             state.streaming = false;
             state.turn_started_at = None;
         }
@@ -923,14 +978,131 @@ pub fn reduce(state: &mut TuiState, event: UiEvent) {
     }
 }
 
-/// Render a tool's [`Outcome`] to a status and an optional body string.
-fn tool_outcome(outcome: &Outcome) -> (ToolStatus, Option<String>) {
-    match outcome {
+/// Give a thinking block that has just ended its duration: the model has
+/// moved on to text, a tool, or the end of the turn.
+fn close_thinking(state: &mut TuiState) {
+    let Some(started) = state.thinking_started_at.take() else {
+        return;
+    };
+    if let Some(Item::Thinking { duration, .. }) = state.transcript.last_mut() {
+        *duration = Some(started.elapsed());
+    }
+}
+
+/// The line that closes the turn now ending: its time, its tokens, and the
+/// edits and failed commands among the calls since its prompt.
+fn turn_summary(state: &TuiState, finished: bool) -> TurnSummary {
+    let calls = state
+        .transcript
+        .iter()
+        .rev()
+        .take_while(|item| !matches!(item, Item::User(_)))
+        .filter_map(|item| match item {
+            Item::Tool(view) => Some(view),
+            _ => None,
+        });
+    let mut edits = 0;
+    let mut failed_commands = 0;
+    for view in calls {
+        if view.name == EDIT_TOOL && view.status == ToolStatus::Done {
+            edits += 1;
+        }
+        if COMMAND_TOOLS.contains(&view.name.as_str())
+            && matches!(view.status, ToolStatus::Failed | ToolStatus::TimedOut)
+        {
+            failed_commands += 1;
+        }
+    }
+    TurnSummary {
+        edits,
+        elapsed: state
+            .turn_started_at
+            .map(|started| started.elapsed())
+            .unwrap_or_default(),
+        failed_commands,
+        finished,
+        tokens: state
+            .status
+            .total_tokens
+            .saturating_sub(state.turn_start_tokens),
+    }
+}
+
+/// Close `view` with `outcome`: its status, its body, and the note its row
+/// carries.
+///
+/// **A command that exited non-zero is a failure here**, though its outcome
+/// is `Ok`: the tool keeps it `Ok` so the model gets the output (see
+/// `tools::reports_failed_exit`), but a row drawn as a green `✓` over a
+/// failing test run hid the one thing the reader needed to see.
+fn finish_tool(view: &mut ToolView, outcome: &Outcome) {
+    let (status, body) = match outcome {
+        Outcome::Ok { content }
+            if COMMAND_TOOLS.contains(&view.name.as_str()) && reports_failed_exit(content) =>
+        {
+            (ToolStatus::Failed, Some(content.clone()))
+        }
         Outcome::Ok { content } => (ToolStatus::Done, Some(content.clone())),
         Outcome::Denied { reason } => (ToolStatus::Denied, Some(reason.clone())),
         Outcome::Err { message } => (ToolStatus::Failed, Some(message.clone())),
         Outcome::TimedOut => (ToolStatus::TimedOut, None),
+    };
+    view.result_note = body
+        .as_deref()
+        .and_then(|body| summarize_result(&view.name, status, body));
+    view.status = status;
+    view.body = body;
+}
+
+/// What a finished call came to, in a few words: the exit code of a failed
+/// command, the lines a `read` returned, the matches a `grep` found. `None`
+/// where the row already says it all.
+fn summarize_result(name: &str, status: ToolStatus, body: &str) -> Option<String> {
+    match (name, status) {
+        (_, ToolStatus::Failed) if COMMAND_TOOLS.contains(&name) => {
+            Some(match failed_exit_code(body) {
+                Some(code) => format!("exit {code}"),
+                None if reports_failed_exit(body) => "killed".to_string(),
+                None => return None,
+            })
+        }
+        ("read", ToolStatus::Done) => Some(count(body.lines().count(), "line", "lines")),
+        ("grep", ToolStatus::Done) => Some(summarize_grep(body)),
+        _ => None,
     }
+}
+
+/// `grep`'s result as a count: matches when its lines are `path:line:text`,
+/// files when it listed only paths, and `no matches` for the empty result `rg`
+/// reports with exit status 1.
+fn summarize_grep(body: &str) -> String {
+    let results: Vec<&str> = body
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !is_annotation_line(line))
+        .collect();
+    if results.is_empty() {
+        return "no matches".to_string();
+    }
+    let matches = results.iter().filter(|line| is_match_line(line)).count();
+    if matches > 0 {
+        count(matches, "match", "matches")
+    } else {
+        count(results.len(), "file", "files")
+    }
+}
+
+/// Whether a `grep` result line is a match, `path:line:text`, rather than a
+/// context line (`path-line-text`) or a bare path.
+fn is_match_line(line: &str) -> bool {
+    line.split_once(':')
+        .and_then(|(_, rest)| rest.split_once(':'))
+        .is_some_and(|(number, _)| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `n` and the noun for it, singular for one.
+pub(crate) fn count(n: usize, one: &str, many: &str) -> String {
+    let noun = if n == 1 { one } else { many };
+    format!("{n} {noun}")
 }
 
 /// A short summary of a tool's arguments: the path for file tools, the command
@@ -941,16 +1113,41 @@ fn tool_outcome(outcome: &Outcome) -> (ToolStatus, Option<String>) {
 /// drops a newline inside a span: `echo a` + newline + `rm -rf build` read as
 /// `echo arm -rf build`, a command that never ran, in the line a user scans
 /// to judge what did.
+///
+/// **The precise target, not just its name.** `read server.py` hid which part
+/// of the file the model looked at, and `grep def SetVal` where it looked: a
+/// `read` names its line range and a `grep` its quoted pattern and path, the
+/// way a developer would type them.
 pub(crate) fn summarize_args(name: &str, args: &serde_json::Value) -> String {
-    let field = match name {
-        "read" | "edit" | "write" => "path",
-        "grep" => "pattern",
-        "shell" => "command",
-        _ => return truncate(&one_line(&args.to_string()), 60),
+    let text = |field: &str| args.get(field).and_then(serde_json::Value::as_str);
+    let summary = match name {
+        "read" => text("path").map(|path| format!("{path}{}", read_range(args))),
+        "edit" | "write" => text("path").map(str::to_string),
+        "grep" => text("pattern").map(|pattern| {
+            let path = text("path").unwrap_or(GREP_DEFAULT_PATH);
+            match text("glob") {
+                Some(glob) => format!("\"{pattern}\" {path} {glob}"),
+                None => format!("\"{pattern}\" {path}"),
+            }
+        }),
+        "shell" => text("command").map(str::to_string),
+        _ => None,
     };
-    match args.get(field).and_then(|value| value.as_str()) {
-        Some(text) => truncate(&one_line(text), 60),
-        None => truncate(&one_line(&args.to_string()), 60),
+    let summary = summary.unwrap_or_else(|| args.to_string());
+    truncate(&one_line(&summary), ARGS_SUMMARY_LIMIT)
+}
+
+/// A `read`'s line range as `:first-last`, `:first-` when it reads to the end,
+/// or nothing for a whole-file read.
+fn read_range(args: &serde_json::Value) -> String {
+    let number = |field: &str| args.get(field).and_then(serde_json::Value::as_u64);
+    match (number("offset"), number("limit")) {
+        (None, None) => String::new(),
+        (offset, Some(limit)) => {
+            let first = offset.unwrap_or(1);
+            format!(":{first}-{}", first + limit.saturating_sub(1))
+        }
+        (Some(offset), None) => format!(":{offset}-"),
     }
 }
 

@@ -113,14 +113,15 @@ fn base64(bytes: &[u8]) -> String {
 
 /// The transcript as a Markdown document: each turn under a heading, tool
 /// calls as a line naming the call with its output fenced below, thinking left
-/// out (it is the model's scratch work, not the conversation).
+/// out (it is the model's scratch work, not the conversation), and so is the
+/// end-of-turn line (a reading of the session, not part of it).
 pub fn transcript_markdown(transcript: &[Item]) -> String {
     let mut out = String::from("# summer-code session\n");
     for item in transcript {
         match item {
             Item::User(text) => out.push_str(&format!("\n## You\n\n{}\n", text.trim())),
             Item::Assistant(text) => out.push_str(&format!("\n## Summer\n\n{}\n", text.trim())),
-            Item::Thinking { .. } => {}
+            Item::Thinking { .. } | Item::TurnSummary(_) => {}
             Item::Tool(view) => {
                 out.push_str(&format!(
                     "\n**{}** `{}` ({})\n",
@@ -207,6 +208,7 @@ mod tests {
             Item::Thinking {
                 text: "hmm".into(),
                 collapsed: true,
+                duration: None,
             },
             Item::Assistant("done".into()),
         ]);

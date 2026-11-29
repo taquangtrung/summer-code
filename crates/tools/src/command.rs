@@ -34,6 +34,16 @@ const EXIT_STATUS_PREFIX: &str = "[exit status ";
 /// The line a child ended by a signal adds instead of an exit status.
 const SIGNAL_DEATH: &str = "[killed by a signal]";
 
+/// The heading that separates a command's stderr from its stdout.
+const STDERR_HEADING: &str = "[stderr]";
+
+/// What opens the line a slow command adds to say how long it took.
+const TOOK_PREFIX: &str = "[took ";
+
+/// The tools whose `Ok` result can still be a failed command: their output
+/// ends with the command's exit status (see [`reports_failed_exit`]).
+pub const COMMAND_TOOLS: &[&str] = &["shell", "shell_output"];
+
 /// How many trailing lines of a result [`reports_failed_exit`] reads: the status
 /// line, and the `[took Ns]` line that may follow it.
 const TRAILER_LINES: usize = 2;
@@ -101,7 +111,7 @@ pub(crate) async fn finish(
 fn format_output(output: &CommandOutput, elapsed: Duration) -> String {
     let mut content = String::from_utf8_lossy(&output.stdout.bytes).into_owned();
     if !output.stderr.bytes.is_empty() {
-        push_section(&mut content, "[stderr]");
+        push_section(&mut content, STDERR_HEADING);
         content.push_str(&String::from_utf8_lossy(&output.stderr.bytes));
     }
     if !output.success() {
@@ -112,7 +122,10 @@ fn format_output(output: &CommandOutput, elapsed: Duration) -> String {
         push_section(&mut content, &status);
     }
     if elapsed >= SLOW_COMMAND {
-        push_section(&mut content, &format!("[took {}s]", elapsed.as_secs()));
+        push_section(
+            &mut content,
+            &format!("{TOOK_PREFIX}{}s]", elapsed.as_secs()),
+        );
     }
     content
 }
@@ -126,11 +139,35 @@ fn format_output(output: &CommandOutput, elapsed: Duration) -> String {
 /// briefs an advisor, has only this text to go on. Only the trailer is read: a
 /// command whose own output quotes an exit status has not failed for it.
 pub fn reports_failed_exit(content: &str) -> bool {
-    content
-        .lines()
-        .rev()
-        .take(TRAILER_LINES)
-        .any(|line| line.starts_with(EXIT_STATUS_PREFIX) || line == SIGNAL_DEATH)
+    trailer(content).any(|line| line.starts_with(EXIT_STATUS_PREFIX) || line == SIGNAL_DEATH)
+}
+
+/// The code a failed command's trailer names: `Some(1)` for `[exit status 1]`.
+/// `None` for a command that succeeded, and for one killed by a signal, which
+/// ended without a code.
+pub fn failed_exit_code(content: &str) -> Option<i32> {
+    trailer(content).find_map(|line| {
+        line.strip_prefix(EXIT_STATUS_PREFIX)?
+            .strip_suffix(']')?
+            .parse()
+            .ok()
+    })
+}
+
+/// Whether `line` is one `format_output` added rather than one the command
+/// printed: the stderr heading, the exit status, a death by signal, or the
+/// time taken. A reader looking for what went wrong skips these, since the
+/// status they carry is already on the row that shows the command.
+pub fn is_annotation_line(line: &str) -> bool {
+    line == STDERR_HEADING
+        || line == SIGNAL_DEATH
+        || line.starts_with(EXIT_STATUS_PREFIX)
+        || (line.starts_with(TOOK_PREFIX) && line.ends_with(']'))
+}
+
+/// The lines a status trailer can be on, last first.
+fn trailer(content: &str) -> impl Iterator<Item = &str> {
+    content.lines().rev().take(TRAILER_LINES)
 }
 
 fn push_section(content: &mut String, heading: &str) {
@@ -182,8 +219,10 @@ mod tests {
         // quotes an exit status is not a failure of its own.
         let slow = format_output(&output(Some(101), "test failed\n", ""), SLOW_COMMAND);
         assert!(reports_failed_exit(&slow), "{slow}");
+        assert_eq!(failed_exit_code(&slow), Some(101), "{slow}");
         let killed = format_output(&output(None, "partial\n", ""), Duration::ZERO);
         assert!(reports_failed_exit(&killed), "{killed}");
+        assert_eq!(failed_exit_code(&killed), None, "a signal names no code");
         let quoted = format_output(
             &output(Some(0), "[exit status 2]\nline\nline\n", ""),
             Duration::ZERO,
