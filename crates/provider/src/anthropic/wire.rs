@@ -109,6 +109,7 @@ fn thinking(thinking: Thinking) -> Value {
             Display::Omitted => json!({ "type": "adaptive" }),
             Display::Summarized => json!({ "type": "adaptive", "display": display.as_str() }),
         },
+        Thinking::Budget { tokens } => json!({ "type": "enabled", "budget_tokens": tokens }),
         Thinking::Disabled => json!({ "type": "disabled" }),
     }
 }
@@ -195,6 +196,15 @@ mod tests {
                 name: "read".into(),
             }],
         }
+    }
+
+    #[test]
+    fn a_thinking_budget_is_sent_as_enabled_with_its_tokens() {
+        // The shape Haiku 4.5 accepts; `adaptive` there is a 400.
+        assert_eq!(
+            thinking(Thinking::Budget { tokens: 16_000 }),
+            json!({ "type": "enabled", "budget_tokens": 16_000 })
+        );
     }
 
     #[test]

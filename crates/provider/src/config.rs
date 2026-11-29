@@ -62,6 +62,15 @@ pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// Required alongside a bearer token. An OAuth token sent as `x-api-key` is a 401.
 pub const OAUTH_BETA: &str = "oauth-2025-04-20";
 
+/// What a budgeted-thinking model needs to think between tool calls. Adaptive
+/// thinking interleaves on its own; `budget_tokens` thinks only before the
+/// first tool call of a turn without it, which in an agent loop is almost never.
+pub const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
+
+/// The thinking budget for a model that takes one instead of adaptive thinking.
+/// Well under `DEFAULT_MAX_TOKENS`, which the budget must stay below.
+pub const THINKING_BUDGET_TOKENS: u32 = 16_000;
+
 // ========================================================================
 // Data Structures
 // ========================================================================
@@ -116,7 +125,14 @@ pub enum Effort {
 /// "default on".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Thinking {
-    Adaptive { display: Display },
+    Adaptive {
+        display: Display,
+    },
+    /// A fixed budget, for the models that predate adaptive thinking and answer
+    /// it with a 400 (Haiku 4.5).
+    Budget {
+        tokens: u32,
+    },
     Disabled,
 }
 
@@ -204,8 +220,22 @@ impl ProviderConfig {
 
     /// Override the model id: a provider profile's default, or a `/model`
     /// selection.
+    /// Use `model`, with the thinking configuration it accepts: adaptive
+    /// thinking, or a fixed budget for a model that predates it.
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
         self.model = model.into();
+        let budgeted = crate::profile::takes_thinking_budget(&self.model);
+        self.thinking = match self.thinking {
+            _ if budgeted => Thinking::Budget {
+                tokens: THINKING_BUDGET_TOKENS,
+            },
+            // Moving off a budgeted model goes back to the default; any other
+            // setting (a display choice, thinking off) was the caller's.
+            Thinking::Budget { .. } => Thinking::Adaptive {
+                display: Display::Omitted,
+            },
+            kept => kept,
+        };
         self
     }
 
@@ -374,6 +404,27 @@ mod tests {
         assert_eq!(config.effort, None);
         assert_eq!(
             config.thinking,
+            Thinking::Adaptive {
+                display: Display::Omitted
+            }
+        );
+    }
+
+    #[test]
+    fn haiku_gets_a_thinking_budget_and_other_models_stay_adaptive() {
+        // Adaptive thinking on Haiku 4.5 is a 400 on every turn, which is how
+        // summer could not run Haiku at all. Switching back must not leave the
+        // budget behind on a model that rejects `budget_tokens`.
+        let haiku = config().with_model("claude-haiku-4-5");
+        assert_eq!(
+            haiku.thinking,
+            Thinking::Budget {
+                tokens: THINKING_BUDGET_TOKENS
+            }
+        );
+        let back = haiku.with_model("claude-sonnet-5-5");
+        assert_eq!(
+            back.thinking,
             Thinking::Adaptive {
                 display: Display::Omitted
             }

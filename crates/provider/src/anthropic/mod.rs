@@ -22,7 +22,9 @@ use async_trait::async_trait;
 use futures_util::stream::{self, BoxStream, StreamExt};
 use serde_json::Value;
 
-use crate::config::{ANTHROPIC_STREAM_IDLE_TIMEOUT, Auth, CONNECT_TIMEOUT, Effort, ProviderConfig};
+use crate::config::{
+    ANTHROPIC_STREAM_IDLE_TIMEOUT, Auth, CONNECT_TIMEOUT, Effort, ProviderConfig, Thinking,
+};
 use crate::provider::{Attempt, Provider, ProviderError, StreamEvent, TurnRequest};
 use crate::retry::{classify, classify_transport, resend, send_with_retry};
 use secrecy::ExposeSecret;
@@ -58,6 +60,10 @@ struct TurnState {
 #[derive(Clone)]
 struct RequestParts {
     api_key: Option<String>,
+    /// The `anthropic-beta` value, every beta this request needs joined by
+    /// commas, or `None` when it needs none. One header, because a second
+    /// `anthropic-beta` header is not merged with the first.
+    beta: Option<String>,
     bearer: Option<String>,
     client: reqwest::Client,
     extra_headers: &'static [(&'static str, &'static str)],
@@ -115,8 +121,16 @@ impl AnthropicProvider {
             Auth::ApiKey(key) => (Some(key.expose_secret().to_string()), None),
             Auth::BearerToken(token) => (None, Some(token.expose_secret().to_string())),
         };
+        let mut betas = Vec::new();
+        if bearer.is_some() {
+            betas.push(crate::config::OAUTH_BETA);
+        }
+        if let Thinking::Budget { .. } = self.config.thinking {
+            betas.push(crate::config::INTERLEAVED_THINKING_BETA);
+        }
         RequestParts {
             api_key,
+            beta: (!betas.is_empty()).then(|| betas.join(",")),
             bearer,
             client: self.client.clone(),
             extra_headers: self.config.extra_headers,
@@ -241,9 +255,10 @@ impl RequestParts {
             request = request.header("x-api-key", key);
         }
         if let Some(token) = &self.bearer {
-            request = request
-                .header("authorization", format!("Bearer {token}"))
-                .header("anthropic-beta", crate::config::OAUTH_BETA);
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        if let Some(beta) = &self.beta {
+            request = request.header("anthropic-beta", beta);
         }
         for (name, value) in self.extra_headers {
             request = request.header(*name, *value);
@@ -354,5 +369,36 @@ impl TurnState {
                 false
             }
         }
+    }
+}
+
+// ========================================================================
+// Tests
+// ========================================================================
+
+#[cfg(test)]
+mod tests {
+    use secrecy::SecretString;
+
+    use super::*;
+
+    fn beta(auth: Auth, model: &str) -> Option<String> {
+        let provider = AnthropicProvider::new(ProviderConfig::new(auth).with_model(model));
+        let url = provider.config().messages_url();
+        provider.parts(url).beta
+    }
+
+    #[test]
+    fn betas_share_one_header_rather_than_replacing_each_other() {
+        // A second `anthropic-beta` header is not merged with the first, so
+        // adding the interleaved-thinking beta beside the OAuth one by setting
+        // the header twice would drop OAuth and 401 every Haiku turn.
+        let token = Auth::BearerToken(SecretString::new("tok".into()));
+        assert_eq!(
+            beta(token, "claude-haiku-4-5").as_deref(),
+            Some("oauth-2025-04-20,interleaved-thinking-2025-05-14")
+        );
+        let key = Auth::ApiKey(SecretString::new("sk".into()));
+        assert_eq!(beta(key, "claude-sonnet-5-5"), None);
     }
 }

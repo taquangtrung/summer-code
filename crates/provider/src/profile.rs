@@ -267,6 +267,11 @@ const GITHUB_COPILOT_ENV_VARS: &[EnvCredential] = &[EnvCredential {
 /// gauge and the compaction budget, so pinning a 1M model at 200K reported a
 /// session as five times fuller than it was, and invited a compaction the window
 /// did not need. Only Haiku is genuinely a 200K model.
+/// The Claude models that predate adaptive thinking. Sending them
+/// `{type: "adaptive"}` fails every turn with "adaptive thinking is not
+/// supported on this model", so summer could not run Haiku at all.
+const THINKING_BUDGET_MODELS: &[&str] = &[MODEL_CLAUDE_HAIKU_4_5];
+
 const ANTHROPIC_MODELS: &[ModelInfo] = &[
     ModelInfo {
         name: DEFAULT_MODEL,
@@ -551,6 +556,12 @@ impl ProviderProfile {
 /// or `None` for an id no profile catalogs (e.g. a live Copilot model the
 /// registry does not pin). `None` rather than a guess, so the statusline can
 /// degrade to showing usage without a percentage or window size.
+/// Whether `model` takes `thinking: {type: "enabled", budget_tokens}` rather
+/// than adaptive thinking, which it rejects with a 400.
+pub fn takes_thinking_budget(model: &str) -> bool {
+    THINKING_BUDGET_MODELS.contains(&model)
+}
+
 pub fn context_window_for(model: &str) -> Option<u64> {
     PROFILES
         .iter()
