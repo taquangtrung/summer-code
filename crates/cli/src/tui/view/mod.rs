@@ -13,8 +13,8 @@
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
-use ratatui::layout::{Margin, Position, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::layout::{Position, Rect};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -27,6 +27,7 @@ use crate::tui::state::{
     Item, PickerStage, PlanDisplay, PlanProgress, SecretInput, ToolStatus, ToolView, TuiState,
     format_age, truncate,
 };
+use crate::tui::theme;
 
 // ========================================================================
 // Constants
@@ -65,10 +66,34 @@ const PERCENT: u64 = 100;
 
 /// The two pointers the welcome banner ends with. Every other key lives in the
 /// `?` cheat sheet: a wall of tips above the prompt read as clutter.
-const WELCOME_HINTS: &[(&str, &str)] = &[("/help", "commands"), ("?", "shortcuts")];
+const WELCOME_HINTS: &[(&str, &str)] = &[
+    ("/help", "commands"),
+    ("?", "shortcuts"),
+    ("ctrl+o", "expand output"),
+];
 
 /// The tool whose results are diffs, and which the transcript shows unfolded.
 pub(crate) const EDIT_TOOL: &str = "edit";
+
+/// What opens the user's own text, in the transcript and in the input box.
+/// Two cells wide, which the cursor arithmetic in [`render_prompt_lines`]
+/// counts on.
+const PROMPT_MARKER: &str = "› ";
+
+/// What ends a tool row whose output is folded away. Quiet, where the old
+/// `(Ctrl+O for details)` on every row was the loudest thing on screen; the
+/// welcome screen names the key once.
+pub(crate) const FOLDED_MARK: &str = " …";
+
+/// The rule down the left of a tool's output, tying it to the row above.
+const BODY_GUTTER: &str = "│ ";
+
+/// How `edit` opens a successful result. The tool row above already names
+/// the file, so the view drops this line and shows the diff.
+const EDIT_RESULT_PREFIX: &str = "Successfully replaced in ";
+
+/// The status footer's height: the statusline and the editing mode share it.
+const STATUS_ROWS: u16 = 1;
 
 // ========================================================================
 // Data Structures
@@ -145,9 +170,7 @@ pub fn view(state: &mut TuiState, input: &InputEditor, frame: &mut Frame) {
             let first_line = queued.lines().next().unwrap_or_default();
             text.lines.push(Line::from(Span::styled(
                 format!("queued: {first_line}"),
-                Style::new()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::ITALIC),
+                theme::muted().add_modifier(Modifier::ITALIC),
             )));
         }
         if let Some(warning) = context_warning(state) {
@@ -157,7 +180,7 @@ pub fn view(state: &mut TuiState, input: &InputEditor, frame: &mut Frame) {
             // Print the question right below the current conversation during reasoning/turns
             text.lines.push(Line::from(Span::styled(
                 format!("summer: {}", prompt.description),
-                Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                theme::warn().add_modifier(Modifier::BOLD),
             )));
             if let Some(diff) = &prompt.diff {
                 text.lines.extend(prompt_diff_lines(diff));
@@ -167,13 +190,10 @@ pub fn view(state: &mut TuiState, input: &InputEditor, frame: &mut Frame) {
                 let is_selected = idx == prompt.selected;
                 if is_selected {
                     text.lines.push(Line::from(vec![
-                        Span::styled(
-                            "● ",
-                            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-                        ),
+                        Span::styled("● ", theme::accent()),
                         Span::styled(
                             format!("[{key_label}] "),
-                            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                            theme::warn().add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
                             text_label.clone(),
@@ -182,9 +202,9 @@ pub fn view(state: &mut TuiState, input: &InputEditor, frame: &mut Frame) {
                     ]));
                 } else {
                     text.lines.push(Line::from(vec![
-                        Span::styled("○ ", Style::new().fg(Color::DarkGray)),
-                        Span::styled(format!("[{key_label}] "), Style::new().fg(Color::DarkGray)),
-                        Span::styled(text_label.clone(), Style::new().fg(Color::Gray)),
+                        Span::styled("○ ", theme::muted()),
+                        Span::styled(format!("[{key_label}] "), theme::muted()),
+                        Span::styled(text_label.clone(), theme::secondary()),
                     ]));
                 }
             }
@@ -291,7 +311,7 @@ fn render_detail(state: &mut TuiState, area: Rect, frame: &mut Frame) {
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             format!("{prefix} detail  j/k Ctrl-D/U Ctrl-F/B gg/G  (Ctrl-O or q to exit)"),
-            Style::new().fg(Color::DarkGray),
+            theme::muted(),
         ))),
         footer,
     );
@@ -302,17 +322,11 @@ fn render_detail(state: &mut TuiState, area: Rect, frame: &mut Frame) {
 // ========================================================================
 
 impl Areas {
-    /// Lay the frame out bottom-up: a two-line status footer (the statusline,
-    /// then the editing mode), a bordered input box above it, and the
-    /// transcript filling whatever is left.
+    /// Lay the frame out bottom-up: a one-row status footer (the statusline,
+    /// with the editing mode on the same row), the input box above it under a
+    /// single rule, and the transcript filling whatever is left.
     fn of(area: Rect, input: &InputEditor) -> Self {
-        // Two footer rows when the frame can spare them, one when it cannot:
-        // six is the smallest frame that still holds a usable chat — one
-        // transcript row, three input rows (two rules and a line), two status
-        // rows. Below that the mode line is what goes, not the statusline or
-        // the input box's rules: the row with the session facts on it is the
-        // one the footer exists for.
-        let status_height = if area.height >= 6 { 2 } else { 1 };
+        let status_height = STATUS_ROWS.min(area.height);
         // The prompt doubles as the picker's filter box, so its height is
         // the buffer's wrapped line count either way; the picker list floats above
         // it (see [`render_picker_popup`]), not inside the box. A pending
@@ -321,8 +335,8 @@ impl Areas {
         let content_width = (area.width as usize).saturating_sub(2).max(1);
         let (visual_lines, _, _) = wrap_prompt(input.buffer(), input.cursor(), content_width);
         let input_rows = (visual_lines.len() as u16).clamp(1, MAX_INPUT_ROWS);
-        // Plus two for the top and bottom rules.
-        let input_height = (input_rows + 2).min(area.height.saturating_sub(status_height));
+        // Plus one for the rule above the prompt.
+        let input_height = (input_rows + 1).min(area.height.saturating_sub(status_height));
         let transcript_height = area.height.saturating_sub(status_height + input_height);
 
         Self {
@@ -352,38 +366,35 @@ impl Areas {
 /// into the area. A pending permission question during reasoning renders
 /// directly in the transcript below the conversation.
 fn render_input_box(state: &TuiState, input: &InputEditor, area: Rect, frame: &mut Frame) {
-    let inner = if area.height >= 3 {
+    let inner = if area.height >= 2 {
         // Dim rules, like Claude Code's, so the band frames the prompt without
         // competing with it.
         let rules = Block::new()
-            .borders(Borders::TOP | Borders::BOTTOM)
-            .border_style(Style::new().fg(Color::DarkGray));
+            .borders(Borders::TOP)
+            .border_style(theme::muted());
         let block = match input.edit_mode() {
             EditMode::Emacs => rules,
             EditMode::VimNormal => rules.title_top(Line::from(vec![Span::styled(
                 " NORMAL ",
-                Style::new()
-                    .fg(Color::Black)
-                    .bg(Color::Blue)
-                    .add_modifier(Modifier::BOLD),
+                theme::selected(),
             )])),
-            EditMode::VimInsert => rules.title_top(Line::from(vec![Span::styled(
-                " INSERT ",
-                Style::new()
-                    .fg(Color::Black)
-                    .bg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            )])),
+            EditMode::VimInsert => {
+                rules.title_top(Line::from(vec![Span::styled(" INSERT ", theme::accent())]))
+            }
         };
         let block = match input.search_label() {
             Some(label) => block.title_top(Line::from(Span::styled(
                 format!(" {label} "),
-                Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                theme::warn().add_modifier(Modifier::BOLD),
             ))),
             None => block,
         };
         frame.render_widget(block, area);
-        area.inner(Margin::new(0, 1))
+        Rect {
+            y: area.y + 1,
+            height: area.height - 1,
+            ..area
+        }
     } else {
         area
     };
@@ -393,10 +404,7 @@ fn render_input_box(state: &TuiState, input: &InputEditor, area: Rect, frame: &m
 
     if let Some(status) = &state.pending_login {
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                status.clone(),
-                Style::new().fg(Color::DarkGray),
-            ))),
+            Paragraph::new(Line::from(Span::styled(status.clone(), theme::muted()))),
             inner,
         );
     } else if let Some(secret) = &state.pending_secret {
@@ -426,14 +434,14 @@ fn render_prompt_lines(input: &InputEditor, inner: Rect, frame: &mut Frame) {
     // longer than the box keeps the caret on screen instead of below it.
     let first = cursor_row.saturating_sub(rows.saturating_sub(1));
 
-    let marker_style = Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD);
+    let marker_style = theme::accent();
     let visible: Vec<Line> = lines
         .iter()
         .enumerate()
         .skip(first)
         .take(rows)
         .map(|(index, line)| {
-            let marker = if index == 0 { "> " } else { "  " };
+            let marker = if index == 0 { PROMPT_MARKER } else { "  " };
             Line::from(vec![
                 Span::styled(marker, marker_style),
                 Span::raw(line.clone()),
@@ -459,14 +467,11 @@ fn render_prompt_lines(input: &InputEditor, inner: Rect, frame: &mut Frame) {
 fn render_secret_input(secret: &SecretInput, inner: Rect, frame: &mut Frame) {
     let prefix = format!("{} API key: ", secret.id.profile().label);
     let masked = secret.masked();
-    let marker_style = Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD);
+    let marker_style = theme::accent();
     let line = Line::from(vec![
         Span::styled(prefix.clone(), marker_style),
         Span::raw(masked.clone()),
-        Span::styled(
-            "  (Enter to save, Esc to cancel)",
-            Style::new().fg(Color::DarkGray),
-        ),
+        Span::styled("  (Enter to save, Esc to cancel)", theme::muted()),
     ]);
     frame.render_widget(Paragraph::new(line), inner);
     let col = inner.x + prefix.chars().count() as u16 + masked.chars().count() as u16;
@@ -502,17 +507,14 @@ fn render_completion_popup(input: &InputEditor, area: Rect, input_area: Rect, fr
     for (index, row) in completion.matches.iter().enumerate() {
         let selected = index == completion.selected;
         let name_style = if selected {
-            Style::new()
-                .bg(Color::Blue)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD)
+            theme::selected()
         } else {
-            Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD)
+            theme::accent()
         };
         let desc_style = if selected {
-            Style::new().bg(Color::Blue).fg(Color::Black)
+            theme::selected()
         } else {
-            Style::new().fg(Color::DarkGray)
+            theme::muted()
         };
         // A command name replaces the whole buffer, so it is shown the way it
         // is typed, `/`-prefixed; a provider id fills an argument after
@@ -606,7 +608,7 @@ fn scrolled_back_line(rows_below: usize) -> Line<'static> {
     let noun = if rows_below == 1 { "row" } else { "rows" };
     Line::from(Span::styled(
         format!("↓ {rows_below} {noun} below · PageDown or the wheel to follow"),
-        Style::new().fg(Color::Black).bg(Color::DarkGray),
+        theme::muted().add_modifier(Modifier::REVERSED),
     ))
 }
 
@@ -731,13 +733,10 @@ fn progress_line(
     let elapsed = started.map(|t| t.elapsed()).unwrap_or_default();
     let glyph = Span::styled(
         format!("{} ", spinner_frame(elapsed)),
-        Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        theme::warn().add_modifier(Modifier::BOLD),
     );
     let label = progress_label(elapsed, uploaded_tokens, downloaded_tokens, is_thinking);
-    Line::from(vec![
-        glyph,
-        Span::styled(label, Style::new().fg(Color::DarkGray)),
-    ])
+    Line::from(vec![glyph, Span::styled(label, theme::muted())])
 }
 
 pub(crate) fn format_token_count(tokens: u64) -> String {
@@ -775,7 +774,11 @@ pub fn transcript_text_expanded(transcript: &[Item], streaming: bool) -> Text<'s
 fn transcript_text_with(transcript: &[Item], expand: bool, streaming: bool) -> Text<'static> {
     let mut lines: Vec<Line<'static>> = Vec::new();
     for (index, item) in transcript.iter().enumerate() {
-        if index > 0 {
+        // A run of tool calls is one block, the way a shell history reads:
+        // a blank row between every call spent half the screen on spacing.
+        let consecutive_tools = matches!(item, Item::Tool(_))
+            && matches!(transcript[index - index.min(1)], Item::Tool(_));
+        if index > 0 && !consecutive_tools {
             lines.push(Line::raw(""));
         }
         let growing = streaming && index + 1 == transcript.len();
@@ -894,12 +897,7 @@ pub fn item_text_with(item: &Item, expand: bool) -> Text<'static> {
             } else {
                 Text::from(
                     text.lines()
-                        .map(|line| {
-                            Line::from(Span::styled(
-                                line.to_string(),
-                                Style::new().fg(Color::DarkGray),
-                            ))
-                        })
+                        .map(|line| Line::from(Span::styled(line.to_string(), theme::muted())))
                         .collect::<Vec<Line>>(),
                 )
             }
@@ -910,7 +908,7 @@ pub fn item_text_with(item: &Item, expand: bool) -> Text<'static> {
         Item::Error(message) => Text::from(
             format!("error: {message}")
                 .lines()
-                .map(|line| Line::from(Span::styled(line.to_string(), Style::new().fg(Color::Red))))
+                .map(|line| Line::from(Span::styled(line.to_string(), theme::error())))
                 .collect::<Vec<_>>(),
         ),
     }
@@ -923,11 +921,11 @@ pub fn item_text_with(item: &Item, expand: bool) -> Text<'static> {
 /// one mashed row with the newlines swallowed instead of as the block the
 /// input box showed while it was being composed.
 fn user_lines(text: &str) -> Vec<Line<'static>> {
-    let marker_style = Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD);
+    let marker_style = theme::accent();
     text.lines()
         .enumerate()
         .map(|(index, line)| {
-            let marker = if index == 0 { "> " } else { "  " };
+            let marker = if index == 0 { PROMPT_MARKER } else { "  " };
             Line::from(vec![
                 Span::styled(marker, marker_style),
                 Span::raw(line.to_string()),
@@ -937,31 +935,38 @@ fn user_lines(text: &str) -> Vec<Line<'static>> {
 }
 
 fn thinking_marker() -> Line<'static> {
-    Line::from(Span::styled("ⓘ thinking", Style::new().fg(Color::DarkGray)))
+    Line::from(Span::styled("ⓘ thinking", theme::muted()))
 }
 
 fn tool_text_with(view: &ToolView, expand: bool) -> Text<'static> {
-    let (marker, color) = tool_glyph(view.status);
-    let collapsed_with_body = view.body.is_some() && view.collapsed && !expand;
+    let (marker, glyph_style) = tool_glyph(view.status);
     let mut header = vec![
-        Span::styled(
-            format!("{marker} {}", view.name),
-            Style::new().fg(color).add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(format!("{marker} "), glyph_style),
+        Span::styled(view.name.clone(), Style::new().add_modifier(Modifier::BOLD)),
         Span::raw(" "),
-        Span::styled(view.args_summary.clone(), Style::new().fg(Color::Gray)),
-        Span::raw(" "),
-        Span::styled(status_label(view.status), Style::new().fg(color)),
+        Span::styled(view.args_summary.clone(), theme::secondary()),
     ];
-    // A collapsed body that never says so is only discoverable by knowing
-    // Ctrl+O exists ahead of time. This is the one hint that it does.
-    if collapsed_with_body {
-        header.push(Span::styled(
-            " (Ctrl+O for details)",
-            Style::new().fg(Color::DarkGray),
-        ));
+    // The glyph already says done, running or failed; a word repeating it is
+    // noise. Only the states a glyph cannot tell apart keep one.
+    if let Some(label) = status_label(view.status) {
+        header.push(Span::styled(format!(" {label}"), glyph_style));
+    }
+    if view.body.is_some() && view.collapsed && !expand {
+        header.push(Span::styled(FOLDED_MARK, theme::muted()));
     }
     let mut lines = vec![Line::from(header)];
+    // A collapsed failure still shows why, on one row: the line a developer
+    // opens the pager for is almost always the first one of the error.
+    if view.collapsed
+        && !expand
+        && matches!(view.status, ToolStatus::Failed | ToolStatus::TimedOut)
+        && let Some(reason) = view.body.as_deref().and_then(first_line)
+    {
+        lines.push(Line::from(vec![
+            Span::styled(BODY_GUTTER, theme::muted()),
+            Span::styled(reason.to_string(), theme::error()),
+        ]));
+    }
     // The body is collapsible and collapsed by default past a size threshold;
     // expanding it is a later pass. Rendered when present and expanded. Lines
     // that look like a diff (`+`/`-`) tint green/red, with the specific
@@ -1002,6 +1007,12 @@ fn tool_text_with(view: &ToolView, expand: bool) -> Text<'static> {
 /// is grey. Tabs become spaces because ratatui drops control characters, which
 /// flattened Go and Makefile indentation.
 fn body_lines(body: &str, diff: bool, limit: usize) -> (Vec<Line<'static>>, usize) {
+    // `edit` opens its result with "Successfully replaced in <path>:", which
+    // the header above already says; the diff is the content.
+    let body = match body.split_once('\n') {
+        Some((first, rest)) if diff && first.starts_with(EDIT_RESULT_PREFIX) => rest,
+        _ => body,
+    };
     let lines = body
         .lines()
         .take(limit)
@@ -1009,11 +1020,11 @@ fn body_lines(body: &str, diff: bool, limit: usize) -> (Vec<Line<'static>>, usiz
             let line = line.replace('\t', TAB_AS_SPACES);
             // A gutter rather than an indent: it ties the body to the header
             // above it at column 0, the way a block quote is marked.
-            let mut spans = vec![Span::styled("│ ", Style::new().fg(Color::DarkGray))];
+            let mut spans = vec![Span::styled(BODY_GUTTER, theme::muted())];
             if !diff {
-                spans.push(Span::styled(line, Style::new().fg(Color::DarkGray)));
+                spans.push(Span::styled(line, theme::muted()));
             } else if line.starts_with("@@ ") {
-                spans.push(Span::styled(line, Style::new().fg(Color::Cyan)));
+                spans.push(Span::styled(line, theme::accent()));
             } else {
                 spans.extend(highlight_diff_line(&line));
             }
@@ -1028,9 +1039,7 @@ fn body_lines(body: &str, diff: bool, limit: usize) -> (Vec<Line<'static>>, usiz
 fn more_lines(text: String) -> Line<'static> {
     Line::from(Span::styled(
         text,
-        Style::new()
-            .fg(Color::DarkGray)
-            .add_modifier(Modifier::ITALIC),
+        theme::muted().add_modifier(Modifier::ITALIC),
     ))
 }
 
@@ -1047,7 +1056,7 @@ fn context_warning(state: &TuiState) -> Option<Line<'static>> {
             format!(
                 "context {percent}% of the way to compaction: older turns will be summarized soon (/compact now to choose when)"
             ),
-            Style::new().fg(Color::Yellow).add_modifier(Modifier::DIM),
+            theme::warn().add_modifier(Modifier::DIM),
         ))
     })
 }
@@ -1057,8 +1066,8 @@ fn context_warning(state: &TuiState) -> Option<Line<'static>> {
 /// since the transcript is drawn from the bottom up, so the banner sits at the
 /// top and the rows above the prompt stay empty.
 fn welcome_text(state: &TuiState, area: Rect) -> Text<'static> {
-    let accent = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
-    let dim = Style::new().fg(Color::DarkGray);
+    let accent = theme::accent();
+    let dim = theme::muted();
     let mut hints = Vec::new();
     for (index, (key, what)) in WELCOME_HINTS.iter().enumerate() {
         if index > 0 {
@@ -1073,13 +1082,9 @@ fn welcome_text(state: &TuiState, area: Rect) -> Text<'static> {
             Span::styled("summer-code", accent),
             Span::styled(format!(" {}", env!("CARGO_PKG_VERSION")), dim),
         ]),
+        // The model and mode are on the footer, always; the banner says only
+        // what the footer does not.
         Line::from(Span::styled(state.status.cwd.clone(), dim)),
-        Line::from(vec![
-            Span::styled("model ", dim),
-            Span::raw(state.status.model.clone()),
-            Span::styled(" · mode ", dim),
-            Span::raw(state.execution_mode.as_str()),
-        ]),
         Line::from(hints),
     ];
     let used = wrapped_height(&Text::from(lines.clone()), area.width);
@@ -1102,28 +1107,15 @@ fn plan_lines(plan: &PlanDisplay) -> Vec<Line<'static>> {
     };
     let mut lines = vec![Line::from(Span::styled(
         format!("plan {done}/{}", plan.steps.len()),
-        Style::new()
-            .fg(Color::DarkGray)
-            .add_modifier(Modifier::BOLD),
+        theme::muted().add_modifier(Modifier::BOLD),
     ))];
     for (index, step) in plan.steps.iter().enumerate() {
         let (marker, style) = if index < done {
-            (
-                "☒",
-                Style::new()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::CROSSED_OUT),
-            )
+            ("☒", theme::muted().add_modifier(Modifier::CROSSED_OUT))
         } else if index == done && plan.progress == PlanProgress::Blocked {
-            (
-                "✗",
-                Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
-            )
+            ("✗", theme::error().add_modifier(Modifier::BOLD))
         } else if index == done && plan.active.is_some() {
-            (
-                "▶",
-                Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-            )
+            ("▶", theme::warn().add_modifier(Modifier::BOLD))
         } else {
             ("☐", Style::new())
         };
@@ -1157,25 +1149,30 @@ fn is_unified_diff(body: &str) -> bool {
 /// timeout is a failure the tool did not recover from, and coloring it like
 /// an in-flight call read as "still going" at a glance. The glyph still
 /// differs (`⏱` vs `✗`), so *which* failure it was stays legible up close.
-fn tool_glyph(status: ToolStatus) -> (&'static str, Color) {
+fn tool_glyph(status: ToolStatus) -> (&'static str, Style) {
     match status {
-        ToolStatus::Running => ("●", Color::Yellow),
-        ToolStatus::Done => ("✓", Color::Green),
-        ToolStatus::Denied | ToolStatus::Failed => ("✗", Color::Red),
-        ToolStatus::TimedOut => ("⏱", Color::Red),
-        ToolStatus::Pending => ("○", Color::DarkGray),
+        ToolStatus::Running => ("●", theme::warn()),
+        ToolStatus::Done => ("✓", theme::ok()),
+        ToolStatus::Denied | ToolStatus::Failed => ("✗", theme::error()),
+        ToolStatus::TimedOut => ("⏱", theme::error()),
+        ToolStatus::Pending => ("○", theme::muted()),
     }
 }
 
-fn status_label(status: ToolStatus) -> &'static str {
+/// The word a tool row carries after its arguments, for the states whose glyph
+/// is shared with another: a refusal and a failure are both `✗`, and a refused
+/// call is one the user acted on.
+fn status_label(status: ToolStatus) -> Option<&'static str> {
     match status {
-        ToolStatus::Running => "running",
-        ToolStatus::Done => "done",
-        ToolStatus::Denied => "denied",
-        ToolStatus::Failed => "failed",
-        ToolStatus::TimedOut => "timed out",
-        ToolStatus::Pending => "pending",
+        ToolStatus::Denied => Some("denied"),
+        ToolStatus::TimedOut => Some("timed out"),
+        ToolStatus::Done | ToolStatus::Failed | ToolStatus::Pending | ToolStatus::Running => None,
     }
+}
+
+/// The first non-blank line of `text`.
+fn first_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|line| !line.is_empty())
 }
 
 /// Render an open `/model` picker: a title naming the stage, then one row per
@@ -1263,22 +1260,19 @@ fn active_session_summary_lines(state: &TuiState) -> (Line<'static>, Line<'stati
         .unwrap_or_else(|| "just now".to_string());
 
     let summary = Line::from(vec![
-        Span::styled(
-            "  Active: ",
-            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-        ),
+        Span::styled("  Active: ", theme::accent()),
         Span::raw(preview),
-        Span::styled(" • ", Style::new().fg(Color::DarkGray)),
-        Span::styled(age, Style::new().fg(Color::DarkGray)),
-        Span::styled(" • ", Style::new().fg(Color::DarkGray)),
+        Span::styled(" • ", theme::muted()),
+        Span::styled(age, theme::muted()),
+        Span::styled(" • ", theme::muted()),
         Span::raw(turns_label),
-        Span::styled(" • ", Style::new().fg(Color::DarkGray)),
+        Span::styled(" • ", theme::muted()),
         Span::raw(format!("{} tokens", state.status.total_tokens)),
     ]);
 
     let header = Line::from(Span::styled(
         "  Past sessions (select to resume):",
-        Style::new().fg(Color::DarkGray),
+        theme::muted(),
     ));
 
     (summary, header)
@@ -1376,10 +1370,7 @@ fn render_picker_popup(
         let end = (start + window).min(total);
         for (offset, row) in rows[start..end].iter().enumerate() {
             let style = if start + offset == picker.selected {
-                Style::new()
-                    .bg(Color::Cyan)
-                    .fg(Color::Black)
-                    .add_modifier(Modifier::BOLD)
+                theme::selected()
             } else {
                 Style::new()
             };
@@ -1420,41 +1411,26 @@ fn render_effort_slider(
     for (i, level) in levels.iter().enumerate() {
         if i > 0 {
             let connector = if i <= selected {
-                Span::styled("──", Style::new().fg(Color::Cyan))
+                Span::styled("──", theme::accent())
             } else {
-                Span::styled("──", Style::new().fg(Color::DarkGray))
+                Span::styled("──", theme::muted())
             };
             slider_spans.push(connector);
         }
 
         let is_sel = i == selected;
         if is_sel {
-            slider_spans.push(Span::styled(
-                format!(" [ {level} ] "),
-                Style::new()
-                    .bg(Color::Cyan)
-                    .fg(Color::Black)
-                    .add_modifier(Modifier::BOLD),
-            ));
+            slider_spans.push(Span::styled(format!(" [ {level} ] "), theme::selected()));
         } else {
-            slider_spans.push(Span::styled(
-                format!(" {level} "),
-                Style::new().fg(Color::DarkGray),
-            ));
+            slider_spans.push(Span::styled(format!(" {level} "), theme::muted()));
         }
     }
 
     let lines = vec![
         Line::from(vec![
-            Span::styled(
-                "  Effort: ",
-                Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("[ {active_level} ]"),
-                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!("  ({model})"), Style::new().fg(Color::DarkGray)),
+            Span::styled("  Effort: ", theme::warn().add_modifier(Modifier::BOLD)),
+            Span::styled(format!("[ {active_level} ]"), theme::accent()),
+            Span::styled(format!("  ({model})"), theme::muted()),
         ]),
         Line::from(slider_spans),
     ];
@@ -1488,8 +1464,8 @@ fn render_auto_accepted(state: &TuiState, area: Rect, input_area: Rect, frame: &
     };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("auto: ", Style::new().fg(Color::DarkGray)),
-            Span::styled(description.to_string(), Style::new().fg(Color::Cyan)),
+            Span::styled("auto: ", theme::muted()),
+            Span::styled(description.to_string(), theme::accent()),
         ])),
         row,
     );
@@ -1574,9 +1550,9 @@ fn render_pending_message(
         width: area.width,
         height,
     };
-    let error_style = Style::new().fg(Color::Red).add_modifier(Modifier::BOLD);
-    let info_style = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
-    let chrome_style = Style::new().fg(Color::DarkGray);
+    let error_style = theme::error().add_modifier(Modifier::BOLD);
+    let info_style = theme::warn().add_modifier(Modifier::BOLD);
+    let chrome_style = theme::muted();
     let mut lines: Vec<Line> = Vec::new();
     if show_hidden_count {
         lines.push(Line::from(Span::styled(

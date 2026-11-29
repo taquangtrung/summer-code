@@ -22,6 +22,8 @@ use std::hash::{Hash, Hasher};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 
+use crate::tui::theme;
+
 // ========================================================================
 // Constants
 // ========================================================================
@@ -138,40 +140,28 @@ pub fn render_markdown(text: &str) -> Text<'static> {
             continue;
         }
 
-        // Markdown headings
+        // Markdown headings: weight carries the level, not a colour per level
+        // and not the `#` marks, which are syntax rather than content.
         if let Some(rest) = line.strip_prefix("# ") {
-            lines.push(Line::from(Span::styled(
-                format!("# {rest}"),
-                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            )));
+            lines.push(Line::from(Span::styled(rest.to_string(), theme::accent())));
         } else if let Some(rest) = line.strip_prefix("## ") {
             lines.push(Line::from(Span::styled(
-                format!("## {rest}"),
-                Style::new()
-                    .fg(Color::LightCyan)
-                    .add_modifier(Modifier::BOLD),
+                rest.to_string(),
+                Style::new().add_modifier(Modifier::BOLD),
             )));
-        } else if let Some(rest) = line.strip_prefix("### ") {
+        } else if let Some(rest) = line
+            .strip_prefix("### ")
+            .or_else(|| line.strip_prefix("#### "))
+        {
             lines.push(Line::from(Span::styled(
-                format!("### {rest}"),
-                Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD),
-            )));
-        } else if let Some(rest) = line.strip_prefix("#### ") {
-            lines.push(Line::from(Span::styled(
-                format!("#### {rest}"),
-                Style::new().fg(Color::Blue),
+                rest.to_string(),
+                theme::secondary().add_modifier(Modifier::BOLD),
             )));
         } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
             let indent = line.len() - trimmed.len();
             let prefix = " ".repeat(indent);
             let content = &trimmed[2..];
-            let mut spans = vec![
-                Span::raw(prefix),
-                Span::styled(
-                    "• ",
-                    Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-                ),
-            ];
+            let mut spans = vec![Span::raw(prefix), Span::styled("• ", theme::muted())];
             spans.extend(render_inline_markdown(content));
             lines.push(Line::from(spans));
         } else if let Some(dot_idx) = trimmed.find(". ")
@@ -184,10 +174,7 @@ pub fn render_markdown(text: &str) -> Text<'static> {
             let content = &trimmed[dot_idx + 2..];
             let mut spans = vec![
                 Span::raw(prefix),
-                Span::styled(
-                    format!("{num}. "),
-                    Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-                ),
+                Span::styled(format!("{num}. "), theme::muted()),
             ];
             spans.extend(render_inline_markdown(content));
             lines.push(Line::from(spans));
@@ -242,7 +229,7 @@ pub(super) fn render_inline_markdown(text: &str) -> Vec<Span<'static>> {
                 spans.push(Span::raw(std::mem::take(&mut cur)));
             }
             let code: String = chars[i + 1..code_end].iter().collect();
-            spans.push(Span::styled(code, Style::new().fg(Color::Cyan)));
+            spans.push(Span::styled(code, theme::code()));
             i = code_end + 1;
             continue;
         }

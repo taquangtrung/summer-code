@@ -96,6 +96,7 @@ mod statusline;
 
 #[cfg(test)]
 mod testing;
+mod theme;
 mod view;
 mod workspace;
 

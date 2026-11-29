@@ -27,12 +27,19 @@ use tools::ShellSpec;
 
 use crate::config::StatusLineConfig;
 use crate::tui::state::Status;
+use crate::tui::theme;
 use crate::tui::view::format_context_tokens;
 
-/// The built-in statusline template, shaped after Claude Code's: the model
-/// (with its reasoning effort, when one is set), the cwd's folder name, and
-/// context-window usage, each pipe-joined and ending in a `? help` hint.
-pub const DEFAULT_STATUSLINE: &str = "{model}{effort} | {folder} | {ctx} | ? help";
+/// The built-in statusline template: the model (with its reasoning effort,
+/// when one is set), the cwd's folder name, and context-window usage, joined
+/// by a muted `·`, then the editing mode and a `? help` hint.
+pub const DEFAULT_STATUSLINE: &str = "{model}{effort} · {folder} · {ctx} · {mode} · ? help";
+
+/// Context-window use, in percent, past which the gauge turns to a warning.
+const CTX_WARN_PERCENT: f64 = 80.0;
+
+/// What joins the editing mode to the line before it.
+const MODE_SEPARATOR: &str = " · ";
 
 /// Reported in the stdin context as `version`.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -148,17 +155,34 @@ impl Statusline {
     }
 
     /// Render the statusline against the live [`Status`]: the configured line
-    /// (template segments, or the command's cached output), then the editing
-    /// mode as a second line beneath it.
+    /// (template segments, or the command's cached output), with the editing
+    /// mode at its end on the same row.
     pub fn render(&self, status: &Status) -> Text<'static> {
-        let mut text = match &self.mode {
-            Mode::BuiltIn(segments) => render_segments(segments, status),
-            Mode::Command(line) => match &line.output {
-                Some(text) => parse_ansi(text),
-                None => Text::default(),
-            },
+        let (mut text, shows_mode) = match &self.mode {
+            Mode::BuiltIn(segments) => (
+                render_segments(segments, status),
+                segments
+                    .iter()
+                    .any(|segment| matches!(segment, Segment::Variable(Variable::Mode))),
+            ),
+            Mode::Command(line) => (
+                line.output.as_deref().map(parse_ansi).unwrap_or_default(),
+                false,
+            ),
         };
-        text.lines.push(mode_line(status));
+        if shows_mode {
+            return text;
+        }
+        match text.lines.first_mut() {
+            Some(line) => {
+                if !line.spans.is_empty() {
+                    line.spans
+                        .push(Span::styled(MODE_SEPARATOR, theme::muted()));
+                }
+                line.spans.extend(mode_spans(status));
+            }
+            None => text.lines.push(Line::from(mode_spans(status))),
+        }
         text
     }
 }
@@ -177,29 +201,40 @@ fn render_segments(segments: &[Segment], status: &Status) -> Text<'static> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     for segment in segments {
         match segment {
-            Segment::Literal(text) => spans.push(Span::raw(text.clone())),
+            Segment::Literal(text) => spans.push(Span::styled(text.clone(), theme::muted())),
             Segment::Variable(variable) => {
-                let (value, color) = variable.render(status);
-                spans.push(Span::styled(value, Style::new().fg(color)));
+                let (value, style) = variable.render(status);
+                spans.push(Span::styled(value, style));
             }
         }
     }
     Text::from(Line::from(spans))
 }
 
-/// The footer's second line: the session's editing mode (`auto`,
-/// `interactive`, `plan`).
+/// The session's editing mode (`auto`, `interactive`, `plan`), at the end of
+/// the footer.
 ///
-/// Appended by [`Statusline::render`] under the template or command line
-/// whichever mode the statusline itself is in, because a command statusline
-/// takes over the *first* line, not the fact of which tools run unasked —
-/// losing sight of the mode because the footer was customized would be the
-/// one change Shift+Tab makes that nothing else on screen reports.
-fn mode_line(status: &Status) -> Line<'static> {
-    Line::from(vec![
-        Span::styled("mode: ", Style::new().fg(Color::DarkGray)),
-        Span::styled(status.execution_mode.as_str(), Style::new().fg(Color::Cyan)),
-    ])
+/// Appended by [`Statusline::render`] whichever mode the statusline itself is
+/// in, because a command statusline takes over the line's content, not the
+/// fact of which tools run unasked: losing sight of the mode because the
+/// footer was customized would be the one change Shift+Tab makes that nothing
+/// else on screen reports. Accented only when it is not the default, since
+/// `auto` and `plan` are the modes that change what a turn may do.
+fn mode_spans(status: &Status) -> Vec<Span<'static>> {
+    let (mode, style) = mode_span(status);
+    vec![Span::styled(mode, style)]
+}
+
+/// The editing mode's text and style, shared by the `{mode}` variable and the
+/// mode appended to a line that has no `{mode}` of its own.
+fn mode_span(status: &Status) -> (String, Style) {
+    let mode = status.execution_mode;
+    let style = if mode == crate::mode::ExecutionMode::Interactive {
+        theme::secondary()
+    } else {
+        theme::accent()
+    };
+    (mode.as_str().to_string(), style)
 }
 
 // ========================================================================
@@ -221,23 +256,26 @@ impl Variable {
         }
     }
 
-    /// The variable's current value and its semantic color.
-    fn render(self, status: &Status) -> (String, Color) {
+    /// The variable's current value and its style.
+    fn render(self, status: &Status) -> (String, Style) {
         match self {
             Self::Ctx => render_ctx(status),
-            Self::Cwd => (status.cwd.clone(), Color::DarkGray),
+            Self::Cwd => (status.cwd.clone(), theme::secondary()),
             Self::Effort => (
                 status
                     .effort
                     .as_ref()
                     .map(|level| format!(" · {level}"))
                     .unwrap_or_default(),
-                Color::Yellow,
+                theme::secondary(),
             ),
-            Self::Folder => (folder_name(&status.cwd), Color::DarkGray),
-            Self::Mode => (status.execution_mode.as_str().to_string(), Color::Cyan),
-            Self::Model => (status.model.clone(), Color::Magenta),
-            Self::Tokens => (format_tokens(status.total_tokens), Color::Cyan),
+            Self::Folder => (folder_name(&status.cwd), theme::secondary()),
+            Self::Mode => mode_span(status),
+            Self::Model => (
+                status.model.clone(),
+                Style::new().add_modifier(Modifier::BOLD),
+            ),
+            Self::Tokens => (format_tokens(status.total_tokens), theme::secondary()),
         }
     }
 }
@@ -587,7 +625,7 @@ fn format_tokens(total: u64) -> String {
 /// model is not in the registry and its window is unknown (a live Copilot model
 /// the static catalog does not pin), so it still reports *something* rather
 /// than rendering `ctx` with no number behind it.
-fn render_ctx(status: &Status) -> (String, Color) {
+fn render_ctx(status: &Status) -> (String, Style) {
     let used = status.context_tokens;
     // Prefer the static registry (correct for every pinned model), then the
     // live Copilot window `resolve_context_window` captured at selection for a
@@ -596,14 +634,21 @@ fn render_ctx(status: &Status) -> (String, Color) {
     match window {
         Some(window) if window > 0 => {
             let pct = used as f64 / window as f64 * 100.0;
+            // Quiet until the window is nearly full, which is the only time
+            // the number asks for anything.
+            let style = if pct >= CTX_WARN_PERCENT {
+                theme::warn()
+            } else {
+                theme::secondary()
+            };
             (
                 format!("{:.1}% ctx ({})", pct, format_context_tokens(window)),
-                Color::Green,
+                style,
             )
         }
         _ => (
             format!("{} ctx", format_context_tokens(used)),
-            Color::DarkGray,
+            theme::secondary(),
         ),
     }
 }
@@ -677,7 +722,7 @@ mod tests {
         // statusline exists to surface.
         assert_eq!(
             rendered,
-            "claude-haiku-4-5 · xhigh | repo | 23.5% ctx (200K) | ? help\nmode: interactive"
+            "claude-haiku-4-5 · xhigh · repo · 23.5% ctx (200K) · interactive · ? help"
         );
     }
 
@@ -690,7 +735,8 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(variables.len(), 4);
+        assert_eq!(variables.len(), 5);
+        assert!(variables.contains(&Variable::Mode));
         assert!(variables.contains(&Variable::Model));
         assert!(variables.contains(&Variable::Effort));
         assert!(variables.contains(&Variable::Folder));
@@ -707,29 +753,40 @@ mod tests {
         let rendered = Statusline::default().render(&status).to_string();
         assert_eq!(
             rendered,
-            "claude-haiku-4-5 | repo | 23.5% ctx (200K) | ? help\nmode: interactive"
+            "claude-haiku-4-5 · repo · 23.5% ctx (200K) · interactive · ? help"
         );
     }
 
     #[test]
-    fn the_editing_mode_rides_a_second_line_for_every_mode() {
-        // The footer's second line is the editing mode, under the configured
-        // line whichever statusline mode is in play: it is the one fact that
-        // changes what runs unasked, and a customized footer must not lose
-        // sight of it. Each name is the one `/mode` and Shift+Tab accept.
-        for (mode, name) in [
-            (crate::mode::ExecutionMode::Auto, "auto"),
-            (crate::mode::ExecutionMode::Interactive, "interactive"),
-            (crate::mode::ExecutionMode::Plan, "plan"),
+    fn the_editing_mode_is_always_on_the_footer_and_never_twice() {
+        // The mode is the one fact that changes what runs unasked, so a
+        // customized footer must not lose sight of it: a template without
+        // `{mode}` gets it appended, one with `{mode}` shows it once. The
+        // non-default modes are the ones accented. Each name is the one
+        // `/mode` and Shift+Tab accept.
+        for (mode, name, style) in [
+            (crate::mode::ExecutionMode::Auto, "auto", theme::accent()),
+            (
+                crate::mode::ExecutionMode::Interactive,
+                "interactive",
+                theme::secondary(),
+            ),
+            (crate::mode::ExecutionMode::Plan, "plan", theme::accent()),
         ] {
             let mut status = status();
             status.execution_mode = mode;
-            let text = Statusline::default().render(&status);
-            assert_eq!(text.lines.len(), 2, "template line, then mode line");
-            assert_eq!(text.lines[1].to_string(), format!("mode: {name}"));
-            // The mode name keeps the `{mode}` variable's cyan, so the live
-            // value reads the same on both lines it can appear on.
-            assert_eq!(text.lines[1].spans[1].style.fg, Some(Color::Cyan));
+            for template in [DEFAULT_STATUSLINE, "{model}"] {
+                let text = Statusline::from_template(template).render(&status);
+                assert_eq!(text.lines.len(), 1, "one footer row");
+                let rendered = text.lines[0].to_string();
+                assert_eq!(rendered.matches(name).count(), 1, "{rendered}");
+                let span = text.lines[0]
+                    .spans
+                    .iter()
+                    .find(|span| span.content == name)
+                    .expect("the mode has its own span");
+                assert_eq!(span.style, style);
+            }
         }
     }
 
@@ -740,7 +797,7 @@ mod tests {
         let line = Statusline::from_template("{folder}");
         assert_eq!(
             line.render(&status).to_string(),
-            "summer-code\nmode: interactive"
+            "summer-code · interactive"
         );
     }
 
@@ -763,9 +820,12 @@ mod tests {
         // shape the statusline is meant to surface.
         let mut status = status();
         status.context_tokens = 47_000;
-        let (text, color) = render_ctx(&status);
+        let (text, style) = render_ctx(&status);
         assert_eq!(text, "23.5% ctx (200K)");
-        assert_eq!(color, Color::Green);
+        assert_eq!(style, theme::secondary());
+        // Quiet until it matters: near the window's end it turns to a warning.
+        status.context_tokens = 190_000;
+        assert_eq!(render_ctx(&status).1, theme::warn());
     }
 
     #[test]
@@ -814,13 +874,13 @@ mod tests {
     #[test]
     fn a_command_statusline_renders_its_cached_output() {
         let mut line = Statusline::from_command("anything".into(), ShellSpec::platform_default());
-        // Before the command's first output, the mode line is all the footer
-        // has — the mode is footer chrome, not the command's to print.
-        assert_eq!(line.render(&status()).to_string(), "mode: interactive");
+        // Before the command's first output, the mode is all the footer has:
+        // the mode is footer chrome, not the command's to print.
+        assert_eq!(line.render(&status()).to_string(), "interactive");
         line.set_output("on main · 2 files".into());
         assert_eq!(
             line.render(&status()).to_string(),
-            "on main · 2 files\nmode: interactive"
+            "on main · 2 files · interactive"
         );
     }
 
@@ -946,9 +1006,6 @@ mod tests {
             cwd: "/app".into(),
         };
         let text = line.render(&status);
-        assert_eq!(
-            text.to_string(),
-            "claude-3-5-sonnet | 1.5k\nmode: interactive"
-        );
+        assert_eq!(text.to_string(), "claude-3-5-sonnet | 1.5k · interactive");
     }
 }

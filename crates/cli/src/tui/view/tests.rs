@@ -2,6 +2,7 @@ use super::*;
 use journal::CallId;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::style::Color;
 
 use provider::{PROFILES, ProviderId};
 
@@ -151,7 +152,7 @@ fn a_pending_login_shows_its_status_instead_of_the_editable_prompt() {
         .collect();
     assert!(rendered.contains("waiting for GitHub"), "{rendered}");
     assert!(
-        !rendered.contains("> "),
+        !rendered.contains("› "),
         "the editable prompt marker must not also render: {rendered}"
     );
 }
@@ -192,7 +193,7 @@ fn a_pending_secret_entry_renders_masked_not_the_key() {
         "the key itself must never render: {rendered}"
     );
     assert!(
-        !rendered.contains("> "),
+        !rendered.contains("› "),
         "the editable prompt marker must not also render: {rendered}"
     );
 }
@@ -631,7 +632,7 @@ fn a_permission_prompt_renders_below_the_conversation_in_transcript() {
     assert!(rendered.contains("[1]"), "the offer: {rendered}");
     assert!(rendered.contains("●"), "bullet item: {rendered}");
     assert!(
-        rendered.contains("> draft"),
+        rendered.contains("› draft"),
         "the prompt renders underneath: {rendered}"
     );
 
@@ -653,7 +654,7 @@ fn a_permission_prompt_renders_below_the_conversation_in_transcript() {
         .expect("ask");
     let input_row = rows
         .iter()
-        .position(|r| r.contains("> draft"))
+        .position(|r| r.contains("› draft"))
         .expect("prompt");
     assert!(
         msg_row < ask_row,
@@ -689,7 +690,7 @@ fn a_multi_line_user_prompt_renders_one_row_per_line() {
         .map(|cell| cell.symbol().to_string())
         .collect();
     assert!(
-        rendered.contains("> line one"),
+        rendered.contains("› line one"),
         "marker on the first row: {rendered}"
     );
     assert!(
@@ -753,7 +754,7 @@ fn the_detail_pager_shows_thinking_and_tool_bodies_expanded() {
 
 #[test]
 fn an_idle_turn_renders_the_editable_prompt() {
-    // When nothing streams, the prompt is editable: the `> ` marker and the
+    // When nothing streams, the prompt is editable: the `› ` marker and the
     // buffer are in the region, and the cursor is placed.
     let mut state = crate::tui::state::TuiState::new(status());
     let mut input = InputEditor::new();
@@ -777,57 +778,34 @@ fn an_idle_turn_renders_the_editable_prompt() {
         .iter()
         .map(|cell| cell.symbol().to_string())
         .collect();
-    assert!(rendered.contains("> "), "the prompt marker is rendered");
+    assert!(rendered.contains("› "), "the prompt marker is rendered");
     assert!(rendered.contains("hi"), "the input buffer is rendered");
 }
 
 #[test]
-fn the_status_footer_renders_the_statusline_then_the_editing_mode() {
-    // Two footer rows: the statusline on the first, the editing mode on
-    // the second. A frame too short to spare the second row drops the
-    // mode line, not the statusline and not the input box's rules.
+fn the_status_footer_is_one_row_holding_the_statusline_and_the_mode() {
+    // One footer row: the session facts and the editing mode share it, so a
+    // short frame never has to choose between them.
     let mut state = crate::tui::state::TuiState::new(status());
     let input = InputEditor::new();
-
-    let backend = TestBackend::new(40, 8);
-    let mut terminal = Terminal::new(backend).unwrap();
-    terminal
-        .draw(|frame| view(&mut state, &input, frame))
-        .unwrap();
-
-    let rows: Vec<String> = {
+    for height in [8, 3] {
+        let mut terminal = Terminal::new(TestBackend::new(60, height)).unwrap();
+        terminal
+            .draw(|frame| view(&mut state, &input, frame))
+            .unwrap();
         let buf = terminal.backend().buffer();
         let width = buf.area.width as usize;
-        buf.content()
+        let rows: Vec<String> = buf
+            .content()
             .chunks(width)
             .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
-            .collect()
-    };
-    assert!(rows[6].contains("mock"), "the statusline row: {rows:?}");
-    assert!(
-        rows[7].contains("mode: interactive"),
-        "the editing-mode row: {rows:?}"
-    );
-
-    // Five rows is below the threshold: the footer keeps its one row for
-    // the statusline, and the mode line is the part that goes.
-    let mut short = Terminal::new(TestBackend::new(40, 5)).unwrap();
-    short.draw(|frame| view(&mut state, &input, frame)).unwrap();
-    let rendered: String = short
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol().to_string())
-        .collect();
-    assert!(
-        rendered.contains("mock"),
-        "the statusline stays: {rendered}"
-    );
-    assert!(
-        !rendered.contains("mode:"),
-        "a short frame drops the mode line: {rendered}"
-    );
+            .collect();
+        let last = rows.last().expect("a footer row");
+        assert!(
+            last.contains("mock") && last.contains("interactive"),
+            "the last row carries both: {rows:?}"
+        );
+    }
 }
 
 #[test]
@@ -1337,7 +1315,7 @@ fn a_collapsed_tool_with_a_body_hints_at_ctrl_o() {
     assert!(
         item_text_with(&Item::Tool(hidden), false)
             .to_string()
-            .contains("Ctrl+O"),
+            .contains(FOLDED_MARK),
         "a collapsed body with nothing to say so is undiscoverable"
     );
 
@@ -1355,7 +1333,7 @@ fn a_collapsed_tool_with_a_body_hints_at_ctrl_o() {
     assert!(
         !item_text_with(&Item::Tool(expanded), false)
             .to_string()
-            .contains("Ctrl+O"),
+            .contains(FOLDED_MARK),
         "nothing is hidden once expanded, so the hint has nothing to point at"
     );
 
@@ -1370,7 +1348,7 @@ fn a_collapsed_tool_with_a_body_hints_at_ctrl_o() {
     assert!(
         !item_text_with(&Item::Tool(no_body), false)
             .to_string()
-            .contains("Ctrl+O"),
+            .contains(FOLDED_MARK),
         "there is nothing behind a still-running call to point at either"
     );
 }
@@ -1775,4 +1753,82 @@ fn a_long_prompt_soft_wraps_in_the_input_box_without_clipping() {
         rendered.contains("soft wrap"),
         "tail of long prompt is visible (not clipped):\n{rendered}"
     );
+}
+
+fn tool(status: ToolStatus, body: Option<&str>) -> Item {
+    Item::Tool(ToolView {
+        call: CallId::new("c".into()),
+        name: "shell".into(),
+        args_summary: "cargo test".into(),
+        status,
+        body: body.map(str::to_string),
+        collapsed: true,
+    })
+}
+
+#[test]
+fn a_tool_row_carries_a_word_only_where_its_glyph_is_ambiguous() {
+    // `✓ shell cargo test done` said done twice. A refusal keeps its word,
+    // since it shares `✗` with a failure and is one the user acted on.
+    let done = item_text_with(&tool(ToolStatus::Done, None), false).to_string();
+    assert_eq!(done, "✓ shell cargo test");
+    let denied = item_text_with(&tool(ToolStatus::Denied, None), false).to_string();
+    assert!(denied.ends_with("denied"), "{denied}");
+}
+
+#[test]
+fn a_collapsed_failure_shows_its_first_error_line() {
+    // The line a developer opens the pager for, without opening it.
+    let failed = tool(
+        ToolStatus::Failed,
+        Some("\ntest parse_empty ... FAILED\n[exit status 101]"),
+    );
+    let lines = item_text_with(&failed, false).lines;
+    assert_eq!(lines.len(), 2, "the row, then one line of why");
+    assert!(lines[1].to_string().contains("test parse_empty ... FAILED"));
+    assert!(!lines[1].to_string().contains("exit status"));
+}
+
+#[test]
+fn consecutive_tool_calls_are_one_block_and_text_keeps_its_spacing() {
+    // A blank row between every call spent half the screen on spacing; the
+    // gap between a reply and the calls around it is what separates turns.
+    let transcript = vec![
+        Item::Assistant("checking".into()),
+        tool(ToolStatus::Done, None),
+        tool(ToolStatus::Done, None),
+        Item::Assistant("done".into()),
+    ];
+    let rows: Vec<String> = transcript_text(&transcript, false)
+        .lines
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "checking",
+            "",
+            "✓ shell cargo test",
+            "✓ shell cargo test",
+            "",
+            "done"
+        ]
+    );
+}
+
+#[test]
+fn an_edit_diff_opens_on_the_hunk_not_on_the_confirmation() {
+    // "Successfully replaced in <path>:" repeats the row above it.
+    let edit = Item::Tool(ToolView {
+        call: CallId::new("c".into()),
+        name: EDIT_TOOL.into(),
+        args_summary: "src/a.rs".into(),
+        status: ToolStatus::Done,
+        body: Some("Successfully replaced in src/a.rs:\n@@ -1 +1 @@\n-old\n+new".into()),
+        collapsed: false,
+    });
+    let rendered = item_text_with(&edit, false).to_string();
+    assert!(!rendered.contains("Successfully replaced"), "{rendered}");
+    assert!(rendered.contains("@@ -1 +1 @@"), "{rendered}");
 }
