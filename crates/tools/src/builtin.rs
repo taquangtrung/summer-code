@@ -1059,6 +1059,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn creating_a_file_in_a_new_directory_creates_the_directory() {
+        // Benchmark sessions lost a round to this: `create` of
+        // `pkg/pyproject.toml` failed with "No such file or directory", and the
+        // model re-sent every file's whole content after a `mkdir`.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outcome = Edit::new()
+            .edit(
+                json!({"action": "create", "path": "pkg/inner/mod.py", "content": "x = 1\n"}),
+                &cx_at(dir.path()),
+            )
+            .await;
+
+        assert!(matches!(outcome, Outcome::Ok { .. }), "{outcome:?}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("pkg/inner/mod.py")).expect("read"),
+            "x = 1\n"
+        );
+    }
+
+    #[tokio::test]
     async fn an_edit_that_names_no_action_does_not_rewrite_the_file() {
         // The lazy call must not be the destructive one. A call carrying a path
         // and content but no `action` used to mean "replace the whole file",

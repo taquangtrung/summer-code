@@ -31,7 +31,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use crate::broker::OpenMode;
 
@@ -50,6 +50,13 @@ const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
 /// Mode for a file the broker creates. The user's umask narrows it, exactly as
 /// it does for `OpenOptions::create`.
 const CREATE_MODE: u64 = 0o666;
+
+/// Mode for a directory the broker creates, narrowed by the umask the same way.
+const DIRECTORY_MODE: libc::mode_t = 0o777;
+
+/// How a directory component is opened to create the next one inside it: a
+/// path-only handle, refusing anything that is not a directory.
+const DIRECTORY_FLAGS: i32 = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
 
 // ========================================================================
 // Data Structures
@@ -84,15 +91,6 @@ struct OpenHow {
 /// and the caller should fall back. Every other error is a genuine refusal or a
 /// genuine I/O failure.
 pub fn open_beneath(root: &File, relative: &Path, access: OpenMode) -> io::Result<File> {
-    if relative.is_absolute() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "open_beneath takes a path relative to the root",
-        ));
-    }
-    let path = CString::new(relative.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
-
     // `O_NONBLOCK` for the same reason `open_regular` uses it: opening a FIFO
     // blocks waiting for a peer, so without it the hang happens before there is
     // a handle to inspect. `O_CLOEXEC` so an authorized handle does not leak
@@ -105,13 +103,74 @@ pub fn open_beneath(root: &File, relative: &Path, access: OpenMode) -> io::Resul
         OpenMode::Write => libc::O_WRONLY | libc::O_CREAT,
     } | libc::O_CLOEXEC
         | libc::O_NONBLOCK;
+    let mode = match access {
+        OpenMode::Read => 0,
+        OpenMode::Write => CREATE_MODE,
+    };
+    openat2_beneath(root, relative, flags, mode)
+}
+
+/// Create every directory missing between `root` and the parent of `relative`,
+/// beneath `root`.
+///
+/// **Each directory is made with `mkdirat` against a descriptor opened beneath
+/// the root**, never with a path the kernel resolves afresh. The parent is
+/// opened with the same `RESOLVE_BENEATH` as a file open, and the name handed to
+/// `mkdirat` is one plain component, which `mkdirat` creates in that parent or
+/// reports as existing without following. So a symlink swapped in for a
+/// component cannot steer the new directory outside the root: the open of the
+/// parent refuses the escape before anything is created.
+///
+/// Same `Unsupported` contract as [`open_beneath`].
+pub fn create_parents_beneath(root: &File, relative: &Path) -> io::Result<()> {
+    let Some(parent) = relative.parent() else {
+        return Ok(());
+    };
+    let mut made = PathBuf::new();
+    for component in parent.components() {
+        let Component::Normal(name) = component else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "create_parents_beneath takes a normalized relative path",
+            ));
+        };
+        let dir = if made.as_os_str().is_empty() {
+            root.try_clone()?
+        } else {
+            openat2_beneath(root, &made, DIRECTORY_FLAGS, 0)?
+        };
+        let c_name = CString::new(name.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
+        // Safety: `c_name` is a valid NUL-terminated C string that outlives the
+        // call and `dir` is a descriptor this frame holds open. `mkdirat` writes
+        // nothing through the pointer.
+        let made_now = unsafe { libc::mkdirat(dir.as_raw_fd(), c_name.as_ptr(), DIRECTORY_MODE) };
+        if made_now != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EEXIST) {
+                return Err(error);
+            }
+        }
+        made.push(name);
+    }
+    Ok(())
+}
+
+/// `openat2(root, relative, flags, mode)` under `RESOLVE_BENEATH`, with
+/// `ENOSYS` reported as [`io::ErrorKind::Unsupported`].
+fn openat2_beneath(root: &File, relative: &Path, flags: i32, mode: u64) -> io::Result<File> {
+    if relative.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "open_beneath takes a path relative to the root",
+        ));
+    }
+    let path = CString::new(relative.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
 
     let how = OpenHow {
         flags: flags as u64,
-        mode: match access {
-            OpenMode::Read => 0,
-            OpenMode::Write => CREATE_MODE,
-        },
+        mode,
         resolve: RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
     };
 
@@ -221,6 +280,38 @@ mod tests {
         let error = open_beneath(&root, Path::new("escape"), OpenMode::Read)
             .expect_err("an absolute symlink leaves the root");
         assert_ne!(error.kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn missing_parents_are_created_beneath_the_root() {
+        // The case a new file in a new package hits: two levels that do not
+        // exist yet, then the file itself.
+        let (dir, root) = fixture();
+        if !supported(&root) {
+            return;
+        }
+        let relative = Path::new("pkg/inner/__init__.py");
+        create_parents_beneath(&root, relative).expect("parents created");
+        assert!(dir.path().join("pkg/inner").is_dir());
+        open_beneath(&root, relative, OpenMode::Write).expect("the file now opens");
+    }
+
+    #[test]
+    fn a_symlinked_parent_pointing_outside_creates_nothing_there() {
+        // The escape the descriptor walk exists to refuse: `out` is a link to a
+        // directory outside the root, so `out/new/file` would make `new` out
+        // there if the parent were resolved by name.
+        let (dir, root) = fixture();
+        if !supported(&root) {
+            return;
+        }
+        let outside = tempfile::tempdir().expect("outside");
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("out")).expect("symlink");
+
+        let error = create_parents_beneath(&root, Path::new("out/new/file"))
+            .expect_err("a parent outside the root may not be created in");
+        assert_ne!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(!outside.path().join("new").exists());
     }
 
     #[test]

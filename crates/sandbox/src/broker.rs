@@ -468,7 +468,17 @@ impl Broker {
         // before the agent touched it, and the write has already been approved,
         // so nothing is captured for a write that will not happen.
         self.snapshots.capture(&path);
-        let file = self.open_authorized(&path, OpenMode::Write)?;
+        let file = match self.open_authorized(&path, OpenMode::Write) {
+            // A new file in a directory that does not exist yet. The write of
+            // `path` is what was authorized, and its missing ancestors are the
+            // part of that write the filesystem needs first: refusing here cost
+            // the model a round re-sending the whole file after a `mkdir`.
+            Err(OpenError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                self.create_parents(&path)?;
+                self.open_authorized(&path, OpenMode::Write)?
+            }
+            opened => opened?,
+        };
         Ok(AuthorizedWrite::new(file))
     }
 
@@ -680,6 +690,28 @@ impl Broker {
     #[cfg(not(target_os = "linux"))]
     fn open_authorized(&self, path: &Path, mode: OpenMode) -> Result<File, OpenError> {
         open_regular(&mut options_for(mode), path)
+    }
+
+    /// Create the directories missing above an authorized `path`, beneath the
+    /// root by descriptor where the kernel can say so.
+    #[cfg(target_os = "linux")]
+    fn create_parents(&self, path: &Path) -> Result<(), OpenError> {
+        if let Some(root_dir) = &self.root_dir
+            && let Ok(relative) = path.strip_prefix(&self.policy.root)
+            && !relative.as_os_str().is_empty()
+        {
+            match crate::openat::create_parents_beneath(root_dir, relative) {
+                Err(error) if error.kind() == io::ErrorKind::Unsupported => {}
+                created => return created.map_err(OpenError::Io),
+            }
+        }
+        create_parents_by_path(path)
+    }
+
+    /// The check-then-create path, on platforms with no `openat2`.
+    #[cfg(not(target_os = "linux"))]
+    fn create_parents(&self, path: &Path) -> Result<(), OpenError> {
+        create_parents_by_path(path)
     }
 
     /// Evaluate, resolve `Ask`, remember, and record. Every path through here
@@ -940,6 +972,15 @@ fn open_regular(options: &mut OpenOptions, path: &Path) -> Result<File, OpenErro
     };
     let file = options.open(path).map_err(OpenError::Io)?;
     regular_file(file, path)
+}
+
+/// Create the directories above `path` by name: the fallback where there is no
+/// root descriptor to create them beneath.
+fn create_parents_by_path(path: &Path) -> Result<(), OpenError> {
+    match path.parent() {
+        Some(parent) => std::fs::create_dir_all(parent).map_err(OpenError::Io),
+        None => Ok(()),
+    }
 }
 
 /// The options for one [`OpenMode`].
