@@ -209,8 +209,13 @@ class Summer(BaseInstalledAgent):
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
         usage = self._journal_usage()
-        context.n_input_tokens = usage["input"]
-        context.n_cache_tokens = usage["cache_read"] + usage["cache_write"]
+        # Harbor's claude-code agent counts every prompt token as input and
+        # only cache reads as cached; the journal's ``input`` is the uncached
+        # remainder alone, so it is summed back up to compare like with like.
+        context.n_input_tokens = (
+            usage["input"] + usage["cache_read"] + usage["cache_write"]
+        )
+        context.n_cache_tokens = usage["cache_read"]
         context.n_output_tokens = usage["output"]
         context.cost_usd = self._cost(usage)
         result = self._result()
