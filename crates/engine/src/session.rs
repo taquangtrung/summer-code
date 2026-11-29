@@ -31,8 +31,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use journal::{
-    Block, CallId, JournalError, Outcome, Record, RecordId, RecordKind, SessionId, Walk,
-    check_version,
+    Block, CallId, JournalError, Outcome, Record, RecordId, RecordKind, SessionId, StopReason,
+    Walk, check_version,
 };
 use provider::{Role, TurnBlock, TurnMessage};
 use thiserror::Error;
@@ -259,7 +259,7 @@ fn observe(
                 }
             }
             state.history.push(HistoryEntry {
-                entry: Entry::Model(turn.blocks.clone()),
+                entry: Entry::Model(replayable_blocks(&turn.blocks, &turn.stop)),
                 ids: vec![record.id],
             });
         }
@@ -315,6 +315,25 @@ fn observe(
     Ok(())
 }
 
+/// The blocks of a model turn that may be sent back to the model.
+///
+/// All of them, except after `max_tokens`: a turn cut off mid-thought ends in a
+/// thinking block that is unfinished and, when the cut fell inside it, larger
+/// than anything else in the window. It is dropped, and the turn keeps only its
+/// text and its calls, which are complete blocks the cut fell after. The live
+/// loop and the resume fold both go through here, so a resumed session sends
+/// what the live one would have.
+pub(crate) fn replayable_blocks(blocks: &[Block], stop: &StopReason) -> Vec<Block> {
+    if *stop != StopReason::MaxTokens {
+        return blocks.to_vec();
+    }
+    blocks
+        .iter()
+        .filter(|block| !matches!(block, Block::Thinking(_)))
+        .cloned()
+        .collect()
+}
+
 /// Rebuild the `Vec<TurnMessage>` the engine runs on from folded history.
 ///
 /// Consecutive tool results batch into one user message, which mirrors the live
@@ -332,6 +351,9 @@ pub fn history_to_messages(history: &[HistoryEntry]) -> Vec<TurnMessage> {
                     role: Role::User,
                 });
             }
+            // A truncated turn that was all thinking keeps no blocks, and an
+            // assistant message with no content is a 400.
+            Entry::Model(blocks) if blocks.is_empty() => {}
             Entry::Model(blocks) => {
                 flush_results(&mut messages, &mut pending);
                 messages.push(TurnMessage {
@@ -417,9 +439,9 @@ pub(crate) fn outcome_to_turn_result(call: &CallId, outcome: &Outcome) -> TurnBl
 #[cfg(test)]
 mod tests {
     use journal::{
-        Access, Block, BlockToolUse, CallId, Decision, Journal, ModelTurn, Outcome, Permission,
-        Record, RecordId, RecordKind, Scope, SessionId, SessionStarted, StopReason, ToolCall,
-        ToolResult, Usage,
+        Access, Block, BlockThinking, BlockToolUse, CallId, Decision, Journal, ModelTurn, Outcome,
+        Permission, Record, RecordId, RecordKind, Scope, SessionId, SessionStarted, StopReason,
+        ToolCall, ToolResult, Usage,
     };
     use provider::TurnBlock;
 
@@ -479,6 +501,43 @@ mod tests {
 
     fn history_entries(state: &SessionState) -> Vec<Entry> {
         state.history.iter().map(|he| he.entry.clone()).collect()
+    }
+
+    #[test]
+    fn a_resumed_truncated_turn_sends_back_nothing_of_its_cut_off_thinking() {
+        // The live loop drops the unfinished thinking and asks the model to
+        // continue; a resume that folded the thinking back in would send a
+        // 64k-token block the live session never sent, and an assistant turn
+        // left with no blocks would be an empty message the API refuses.
+        let thinking = Block::Thinking(BlockThinking::new("sig".into(), "long".into()));
+        let walk = walk_of(vec![
+            started(),
+            RecordKind::UserMessage { text: "hi".into() },
+            RecordKind::ModelTurn(ModelTurn::new(
+                vec![thinking.clone()],
+                StopReason::MaxTokens,
+                Usage::zero(),
+            )),
+            RecordKind::UserMessage {
+                text: "continue".into(),
+            },
+            RecordKind::ModelTurn(ModelTurn::new(
+                vec![thinking],
+                StopReason::EndTurn,
+                Usage::zero(),
+            )),
+        ]);
+        let messages = history_to_messages(&fold(walk).unwrap().history);
+
+        let roles: Vec<Role> = messages.iter().map(|message| message.role).collect();
+        assert!(
+            matches!(roles[..], [Role::User, Role::User, Role::Assistant]),
+            "the cut-off turn must not reach the request"
+        );
+        assert!(
+            matches!(messages[2].content[..], [TurnBlock::Thinking(_)]),
+            "a finished turn keeps its thinking"
+        );
     }
 
     #[test]

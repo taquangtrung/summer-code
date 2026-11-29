@@ -316,6 +316,7 @@ impl EngineBuilder {
             plan_open: false,
             plan_nudged: false,
             pending_title: None,
+            truncation_retries: 0,
             turn_openers: Vec::new(),
             verify_retries: 0,
         }

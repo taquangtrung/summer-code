@@ -101,6 +101,21 @@ fn end(stop: StopReason, usage: Usage) -> StreamEvent {
     StreamEvent::TurnEnd(TurnEnd { stop, usage })
 }
 
+/// A turn that spends its whole output budget thinking and is cut off there,
+/// which is how a model reasoning about a hard task in one round looks.
+fn cut_off_while_thinking() -> ScriptedTurn {
+    ScriptedTurn {
+        events: vec![
+            StreamEvent::ThinkingDelta(ThinkingDelta {
+                signature: Some("EqoBCkgIAx==".into()),
+                text: Some("first the board encoding, then".into()),
+            }),
+            StreamEvent::BlockEnd,
+            end(StopReason::MaxTokens, Usage::new(10, 64_000, 0, 0)),
+        ],
+    }
+}
+
 /// Flatten scripted event groups into one turn. `StreamEvent` is deliberately
 /// not `Clone`, so `concat` is unavailable.
 fn chain<const N: usize>(groups: [Vec<StreamEvent>; N]) -> Vec<StreamEvent> {
@@ -328,16 +343,22 @@ async fn refusal_is_an_answer_not_an_error() {
 }
 
 #[tokio::test]
-async fn truncated_output_is_an_error_not_a_completed_turn() {
+async fn output_truncated_on_every_retry_is_an_error_not_a_completed_turn() {
+    // One cut-off turn and the two continuations it is allowed: a model that
+    // keeps hitting the ceiling is not converging, and must not read as done.
     let (mut engine, _sink) = engine(
         "truncated",
-        vec![ScriptedTurn {
-            events: vec![
-                StreamEvent::TextDelta("half a thou".into()),
-                StreamEvent::BlockEnd,
-                end(StopReason::MaxTokens, Usage::new(10, 64_000, 0, 0)),
-            ],
-        }],
+        vec![
+            ScriptedTurn {
+                events: vec![
+                    StreamEvent::TextDelta("half a thou".into()),
+                    StreamEvent::BlockEnd,
+                    end(StopReason::MaxTokens, Usage::new(10, 64_000, 0, 0)),
+                ],
+            },
+            cut_off_while_thinking(),
+            cut_off_while_thinking(),
+        ],
         Limits::defaults(),
     );
 
@@ -359,12 +380,16 @@ async fn a_truncated_turn_still_answers_the_calls_it_managed_to_ask_for() {
     // the fold reads back the history just recorded.
     let (mut engine, sink) = engine(
         "truncated-with-calls",
-        vec![ScriptedTurn {
-            events: chain([
-                tool_call("toolu_cut", r#"{"path":"a.txt"}"#),
-                vec![end(StopReason::MaxTokens, Usage::new(10, 64_000, 0, 0))],
-            ]),
-        }],
+        vec![
+            ScriptedTurn {
+                events: chain([
+                    tool_call("toolu_cut", r#"{"path":"a.txt"}"#),
+                    vec![end(StopReason::MaxTokens, Usage::new(10, 64_000, 0, 0))],
+                ]),
+            },
+            cut_off_while_thinking(),
+            cut_off_while_thinking(),
+        ],
         Limits::defaults(),
     );
 
@@ -374,6 +399,40 @@ async fn a_truncated_turn_still_answers_the_calls_it_managed_to_ask_for() {
         "max_tokens must not read as a finished turn, got {error:?}"
     );
     assert_every_call_answered(&sink.records());
+}
+
+#[tokio::test]
+async fn a_turn_cut_off_while_thinking_is_asked_to_continue() {
+    // Stopping at the first truncation made the hardest task an automatic
+    // failure: the model had spent the round reasoning and had nothing to show.
+    // Told what happened, it takes a step and the turn finishes.
+    let (mut engine, sink) = engine(
+        "truncated-then-done",
+        vec![
+            cut_off_while_thinking(),
+            ScriptedTurn {
+                events: vec![
+                    StreamEvent::TextDelta("done".into()),
+                    StreamEvent::BlockEnd,
+                    end(StopReason::EndTurn, Usage::zero()),
+                ],
+            },
+        ],
+        Limits::defaults(),
+    );
+
+    let summary = engine
+        .turn("write a chess engine in regex".into())
+        .await
+        .unwrap();
+    assert_eq!(summary.stop, Stop::Done);
+    let nudged = sink.records().iter().any(|record| {
+        matches!(&record.kind, RecordKind::UserMessage { text } if text.contains("output limit"))
+    });
+    assert!(
+        nudged,
+        "the continuation must be journaled, or resume diverges"
+    );
 }
 
 #[tokio::test]

@@ -111,6 +111,14 @@ const TITLE_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// full model turn spent until `max_turns` ran out.
 const MAX_VERIFY_RETRIES: u32 = 2;
 
+/// How many times one turn is asked to continue after its output hit
+/// `max_tokens` before it ends [`EngineError::Truncated`]. A model that spends
+/// the whole budget reasoning about a hard task in one round has nothing to show
+/// for it, and stopping there makes the task an automatic failure; asked once to
+/// take a concrete step, it usually does. One that is cut off again after that
+/// is not converging.
+const MAX_TRUNCATION_RETRIES: u32 = 2;
+
 /// What the model is told when it tries to end a turn mid-plan.
 const PLAN_OPEN_MESSAGE: &str = "The active plan still has steps outstanding. Finish them, or call `plan` again with \
      status `completed` or `blocked` to say where it stands.";
@@ -143,6 +151,13 @@ const CONTINUE_PROMPT: &str = "Continue the active plan. Close it with status `c
 /// then hit `max_tokens`. The call was never dispatched: the turn was cut off.
 const TRUNCATED_MESSAGE: &str =
     "not run: the turn was truncated at max_tokens before this call was dispatched";
+
+/// What the model is told after a turn that hit `max_tokens`. Its unfinished
+/// thinking is not sent back (see `session::replayable_blocks`), so it is told
+/// what happened rather than left to repeat the same round.
+const TRUNCATION_PROMPT: &str = "Your last response hit the output limit before it finished, and its reasoning was \
+     discarded. Do not work the whole solution out at once: settle the next concrete step, \
+     keep the reasoning short, and take that step with a tool call.";
 
 /// The longest a generated session title may be, in words. Short enough that a
 /// `/resume` picker row stays one line beside the id and the age.
@@ -226,6 +241,9 @@ pub struct Engine {
     /// How many times this turn has been sent back by the verify gate since it
     /// last passed. See [`MAX_VERIFY_RETRIES`].
     verify_retries: u32,
+    /// How many times this turn has been asked to continue after hitting
+    /// `max_tokens`. See [`MAX_TRUNCATION_RETRIES`].
+    truncation_retries: u32,
 }
 
 /// One finished sub-session, reported by whatever ran it.
@@ -726,6 +744,7 @@ impl Engine {
         // only the first turn of a session ever gave one.
         self.plan_nudged = false;
         self.verify_retries = 0;
+        self.truncation_retries = 0;
 
         let mut turns = 0u32;
         let mut tool_calls = 0u32;
@@ -789,7 +808,7 @@ impl Engine {
                 usage,
             )))?;
             self.history.push(HistoryEntry {
-                entry: Entry::Model(blocks.clone()),
+                entry: Entry::Model(session::replayable_blocks(&blocks, &stop)),
                 ids: vec![self.head.expect("head set by the ModelTurn record")],
             });
 
@@ -815,9 +834,26 @@ impl Engine {
                 // `max_tokens` and calling `turn` again, rebuilds a window whose
                 // `tool_use` blocks have no results: a 400, and the same 400 on
                 // resume, since the fold reads back the history just recorded.
+                //
+                // Then, unless it has already happened too often this turn, the
+                // model is told and asked for a concrete step: the cut-off
+                // thinking is out of the window, so the next round starts from
+                // the same evidence with a smaller ask.
                 StopReason::MaxTokens => {
                     self.answer_all(&requested_calls(&blocks), TRUNCATED_MESSAGE)?;
-                    return Err(EngineError::Truncated);
+                    if self.truncation_retries >= MAX_TRUNCATION_RETRIES {
+                        return Err(EngineError::Truncated);
+                    }
+                    self.truncation_retries += 1;
+                    self.record(RecordKind::UserMessage {
+                        text: TRUNCATION_PROMPT.to_string(),
+                    })?;
+                    let id = self.head.expect("head set by record");
+                    self.history.push(HistoryEntry {
+                        entry: Entry::User(TRUNCATION_PROMPT.to_string()),
+                        ids: vec![id],
+                    });
+                    continue;
                 }
                 // A server-side tool hit its iteration limit. Not a failure and
                 // not a retry: re-send and the server resumes.
