@@ -54,6 +54,32 @@ SESSIONS_DIR = "sessions"
 MODEL_TURN = "model_turn"
 USAGE_FIELDS = ("input", "output", "cache_read", "cache_write")
 
+#: Anthropic first-party prices in USD per million tokens, per journal usage
+#: field, so a run reports what it cost the way Harbor's claude-code agent does.
+#: Cache writes are the 5-minute rate (1.25x input), the TTL summer requests.
+#: A model missing here reports no cost rather than a wrong one.
+PRICES_PER_MTOK = {
+    "claude-opus-5-5": {
+        "input": 4.0,
+        "output": 20.0,
+        "cache_write": 5.0,
+        "cache_read": 0.20,
+    },
+    "claude-sonnet-5-5": {
+        "input": 2.0,
+        "output": 10.0,
+        "cache_write": 2.5,
+        "cache_read": 0.20,
+    },
+    "claude-haiku-4-5": {
+        "input": 1.0,
+        "output": 5.0,
+        "cache_write": 1.25,
+        "cache_read": 0.10,
+    },
+}
+TOKENS_PER_MTOK = 1_000_000
+
 
 # ========================================================================
 # Options
@@ -178,6 +204,7 @@ class Summer(BaseInstalledAgent):
         context.n_input_tokens = usage["input"]
         context.n_cache_tokens = usage["cache_read"] + usage["cache_write"]
         context.n_output_tokens = usage["output"]
+        context.cost_usd = self._cost(usage)
         result = self._result()
         if result is None:
             return
@@ -213,6 +240,18 @@ class Summer(BaseInstalledAgent):
             )
         provider, _, model = self.model_name.rpartition("/")
         return provider or DEFAULT_PROVIDER, model
+
+    def _cost(self, usage: dict[str, int]) -> float | None:
+        """What ``usage`` cost at first-party prices, or ``None`` for a model
+        or provider with no entry in ``PRICES_PER_MTOK``."""
+        provider, model = self._provider_and_model()
+        prices = PRICES_PER_MTOK.get(model) if provider == DEFAULT_PROVIDER else None
+        if prices is None:
+            return None
+        return (
+            sum(usage[field] * prices[field] for field in USAGE_FIELDS)
+            / TOKENS_PER_MTOK
+        )
 
     def _journal_usage(self) -> dict[str, int]:
         """Every model round's usage, summed over the session journals.
