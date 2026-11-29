@@ -9,6 +9,7 @@ file for how to build the binary and run a dataset.
 
 import json
 import shlex
+import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Annotated, override
@@ -57,6 +58,14 @@ LOCAL_API_KEY_ENV = "SUMMER_LOCAL_API_KEY"
 RESULT_FILE = "summer.json"
 STDERR_FILE = "summer.stderr"
 SESSIONS_DIR = "sessions"
+
+#: The task text, uploaded beside the logs and fed to summer on stdin rather
+#: than passed as an argument. On the command line it is in the `cmdline` of
+#: summer and of the shell that starts it, and a task that has the model clean
+#: up processes by name matches both: on `make-mips-interpreter` the model
+#: killed every process whose command line mentioned `vm.js`, the task's own
+#: emulator, and so killed summer mid-call with no result written.
+INSTRUCTION_FILE = "instruction.md"
 
 #: The journal record a model round writes, and the token counts it carries.
 MODEL_TURN = "model_turn"
@@ -219,10 +228,15 @@ class Summer(BaseInstalledAgent):
         # there afterwards: Harbor kills a run at its timeout, and a copy that
         # never ran lost the journals of exactly the runs worth reading.
         sessions = logs / SESSIONS_DIR
+        prompt = logs / INSTRUCTION_FILE
+        with tempfile.TemporaryDirectory() as scratch:
+            staged = Path(scratch) / INSTRUCTION_FILE
+            staged.write_text(instruction)
+            await environment.upload_file(staged, str(prompt))
         command = (
             f'mkdir -p {sessions} "$HOME/.summer" && '
             f'ln -sfn {sessions} "$HOME/.summer/projects" && {enter_root}'
-            f"{REMOTE_BINARY} --print {shlex.quote(instruction)} "
+            f"{REMOTE_BINARY} --print < {prompt} "
             f"--output-format json --mode full "
             f"--provider {shlex.quote(provider)} --model {shlex.quote(model)} "
             f"{self.build_cli_flags()} "
