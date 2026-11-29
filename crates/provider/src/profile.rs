@@ -31,6 +31,9 @@ const MODEL_GLM_5_TURBO: &str = "glm-5-turbo";
 const MODEL_GLM_5_1: &str = "glm-5.1";
 const MODEL_GLM_5_2: &str = "glm-5.2";
 const MODEL_GLM_5_3: &str = "glm-5.3";
+const MODEL_GLM_5_3_FLASH: &str = "glm-5.3-flash";
+const MODEL_GLM_5_3_FLASHX: &str = "glm-5.3-flashx";
+const MODEL_GLM_5_4: &str = "glm-5.4";
 
 const ZAI_BASE_URL: &str = "https://api.z.ai/api/anthropic";
 
@@ -309,10 +312,24 @@ const ANTHROPIC_MODELS: &[ModelInfo] = &[
 /// was expanded from 128K to 200K after launch, so the old 128K pin was wrong
 /// even for a model the list already had. GLM-5.3 and 5.2 are 1M-window
 /// models; 5.3 takes text-only input, which costs this harness nothing (it
-/// sends no images) and is why it can also be the default.
+/// sends no images) and is why it can also be the default. GLM-5.4 and the
+/// 5.3 Flash pair are 1M-window models too (docs.z.ai, 2026-11-30); 5.4 is
+/// served on the GLM Coding Plan only, with no pay-per-token API yet.
 const ZAI_MODELS: &[ModelInfo] = &[
     ModelInfo {
+        name: MODEL_GLM_5_4,
+        context_window: 1_000_000,
+    },
+    ModelInfo {
         name: MODEL_GLM_5_3,
+        context_window: 1_000_000,
+    },
+    ModelInfo {
+        name: MODEL_GLM_5_3_FLASHX,
+        context_window: 1_000_000,
+    },
+    ModelInfo {
+        name: MODEL_GLM_5_3_FLASH,
         context_window: 1_000_000,
     },
     ModelInfo {

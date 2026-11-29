@@ -61,28 +61,36 @@ SESSIONS_DIR = "sessions"
 MODEL_TURN = "model_turn"
 USAGE_FIELDS = ("input", "output", "cache_read", "cache_write")
 
-#: Anthropic first-party prices in USD per million tokens, per journal usage
+#: First-party prices in USD per million tokens, per provider and journal usage
 #: field, so a run reports what it cost the way Harbor's claude-code agent does.
-#: Cache writes are the 5-minute rate (1.25x input), the TTL summer requests.
-#: A model missing here reports no cost rather than a wrong one.
+#: Anthropic cache writes are the 5-minute rate (1.25x input), the TTL summer
+#: requests. Z.ai lists no cache-write price (storage is free for now), so a
+#: write is charged as input. A model missing here reports no cost rather than
+#: a wrong one: GLM-5.4 has no pay-per-token price yet.
 PRICES_PER_MTOK = {
-    "claude-opus-5-5": {
+    ("anthropic", "claude-opus-5-5"): {
         "input": 4.0,
         "output": 20.0,
         "cache_write": 5.0,
         "cache_read": 0.20,
     },
-    "claude-sonnet-5-5": {
+    ("anthropic", "claude-sonnet-5-5"): {
         "input": 2.0,
         "output": 10.0,
         "cache_write": 2.5,
         "cache_read": 0.20,
     },
-    "claude-haiku-4-5": {
+    ("anthropic", "claude-haiku-4-5"): {
         "input": 1.0,
         "output": 5.0,
         "cache_write": 1.25,
         "cache_read": 0.10,
+    },
+    ("zai", "glm-5.3-flash"): {
+        "input": 0.15,
+        "output": 0.50,
+        "cache_write": 0.15,
+        "cache_read": 0.03,
     },
 }
 TOKENS_PER_MTOK = 1_000_000
@@ -262,7 +270,7 @@ class Summer(BaseInstalledAgent):
         """What ``usage`` cost at first-party prices, or ``None`` for a model
         or provider with no entry in ``PRICES_PER_MTOK``."""
         provider, model = self._provider_and_model()
-        prices = PRICES_PER_MTOK.get(model) if provider == DEFAULT_PROVIDER else None
+        prices = PRICES_PER_MTOK.get((provider, model))
         if prices is None:
             return None
         return (
