@@ -26,13 +26,18 @@ const NAME: &str = "unaudited-success";
 /// the list stays short and each entry has to be true by construction rather
 /// than by current behaviour: `skill` returns a body from a registry built
 /// before the sandbox closed, and `plan` formats its own arguments back.
+/// `advise` is the one entry with an effect outside the session: it sends the
+/// brief to the advisor's provider, the same unbrokered channel every model turn
+/// of the session itself goes through, and its file reads go through the broker
+/// and are recorded like any other. A consult with no files to read therefore
+/// makes no broker request at all, correctly.
 ///
 /// The alternative, before it is asked for: leaving them out. That was the
 /// state until skills were first used, and it made every skill load print a
 /// property violation. A monitor that cries wolf on correct behaviour is worse
 /// than one property short, because the next real violation reads as more
 /// noise.
-const IN_MEMORY_TOOLS: &[&str] = &["plan", "skill"];
+const IN_MEMORY_TOOLS: &[&str] = &["advise", "plan", "skill"];
 
 // ========================================================================
 // Data Structures
