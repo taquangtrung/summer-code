@@ -5,7 +5,7 @@
 //!
 //! | Condition | Class | Action |
 //! |---|---|---|
-//! | 429 | `RateLimited` | Honor `retry-after` exactly if present, else backoff |
+//! | 429 | `RateLimited` | Honor `retry-after` exactly if present, else the longer rate-limit backoff |
 //! | 529 | `Overloaded` | Backoff |
 //! | other 5xx | `Server` | Backoff |
 //! | reset, TLS, DNS, timeout | `Transport` | Backoff |
@@ -27,6 +27,20 @@ pub const MAX_ATTEMPTS: u32 = 5;
 const BASE_BACKOFF: Duration = Duration::from_secs(1);
 const BACKOFF_FACTOR: u32 = 2;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// The schedule for a 429 that names no `retry-after`.
+///
+/// Providers that limit by concurrency rather than by tokens per minute (the
+/// open-model clouds summer is built to run on) answer a burst of sessions with
+/// 429s and no header, and free a slot only when another session's request
+/// finishes, which takes tens of seconds. The general schedule gives up after
+/// about eight seconds of waiting in all, so six benchmark sessions sharing one
+/// key lost ten of twelve trials before their first round. This one waits
+/// minutes in total, and its jitter keeps at least half of each step, so a
+/// retry cannot land again a few milliseconds after the refusal.
+const RATE_LIMIT_BASE_BACKOFF: Duration = Duration::from_secs(10);
+const RATE_LIMIT_MAX_BACKOFF: Duration = Duration::from_secs(120);
+const RATE_LIMIT_MAX_ATTEMPTS: u32 = 8;
 
 /// A ceiling on `retry-after`.
 ///
@@ -52,16 +66,29 @@ const OVERLOADED_STATUS: u16 = 529;
 /// jitter is not decoration. Without it every agent that hit the same rate limit
 /// retries in lockstep and hits it again together.
 pub fn backoff(error: &ProviderError, attempt: u32) -> Duration {
-    if let ProviderError::RateLimited {
-        retry_after: Some(delay),
-    } = error
-    {
-        return (*delay).min(MAX_RETRY_AFTER);
+    match error {
+        ProviderError::RateLimited {
+            retry_after: Some(delay),
+        } => (*delay).min(MAX_RETRY_AFTER),
+        ProviderError::RateLimited { retry_after: None } => {
+            let ceiling = rate_limit_ceiling(attempt);
+            ceiling / 2 + jitter(ceiling / 2)
+        }
+        _ => jitter(ceiling(attempt)),
     }
-    jitter(ceiling(attempt))
 }
 
-/// Send until one succeeds, one fails fatally, or [`MAX_ATTEMPTS`] are spent,
+/// How many sends `error` allows before it is surfaced. A rate limit gets more
+/// than a server fault: it is the provider asking for patience, not failing.
+fn max_attempts(error: &ProviderError) -> u32 {
+    match error {
+        ProviderError::RateLimited { .. } => RATE_LIMIT_MAX_ATTEMPTS,
+        _ => MAX_ATTEMPTS,
+    }
+}
+
+/// Send until one succeeds, one fails fatally, or the failure's attempts are
+/// spent ([`MAX_ATTEMPTS`], more for a rate limit),
 /// recording every failure in `attempts` for the engine to journal.
 ///
 /// `attempt` is the number of the last send so far, 0 before the first. It is
@@ -82,7 +109,7 @@ where
             Ok(answer) => return Ok(answer),
             Err(error) => {
                 record_attempt(attempts, &error, *attempt);
-                if !error.is_retryable() || *attempt >= MAX_ATTEMPTS {
+                if !error.is_retryable() || *attempt >= max_attempts(&error) {
                     return Err(error);
                 }
                 tokio::time::sleep(backoff(&error, *attempt)).await;
@@ -130,6 +157,14 @@ pub(crate) fn record_attempt(attempts: &Mutex<Vec<Attempt>>, error: &ProviderErr
 fn ceiling(attempt: u32) -> Duration {
     let exponent = BACKOFF_FACTOR.saturating_pow(attempt.saturating_sub(1));
     BASE_BACKOFF.saturating_mul(exponent).min(MAX_BACKOFF)
+}
+
+/// The rate-limit schedule's ceiling for `attempt`, before jitter.
+fn rate_limit_ceiling(attempt: u32) -> Duration {
+    let exponent = BACKOFF_FACTOR.saturating_pow(attempt.saturating_sub(1));
+    RATE_LIMIT_BASE_BACKOFF
+        .saturating_mul(exponent)
+        .min(RATE_LIMIT_MAX_BACKOFF)
 }
 
 /// Full jitter: uniform over `[0, ceiling]`, not `ceiling` plus a wobble.
@@ -275,6 +310,29 @@ mod tests {
     }
 
     #[test]
+    fn a_rate_limit_without_retry_after_waits_minutes_not_seconds() {
+        // Ten of twelve trials on a concurrency-limited provider were lost to
+        // the general schedule, which waits about eight seconds in all before
+        // surfacing the 429.
+        let error = ProviderError::RateLimited { retry_after: None };
+        let floor: Duration = (1..max_attempts(&error))
+            .map(|attempt| rate_limit_ceiling(attempt) / 2)
+            .sum();
+        assert!(
+            floor >= Duration::from_secs(180),
+            "waits at least {floor:?}"
+        );
+        for attempt in 1..max_attempts(&error) {
+            let delay = backoff(&error, attempt);
+            let ceiling = rate_limit_ceiling(attempt);
+            assert!(
+                delay >= ceiling / 2 && delay <= ceiling,
+                "{delay:?} at {attempt}"
+            );
+        }
+    }
+
+    #[test]
     fn an_absurd_retry_after_is_capped() {
         // Honoring it "exactly" must not mean parking the agent for 30 years on
         // a header nobody can see.
@@ -393,9 +451,10 @@ mod tests {
         })
         .await;
 
+        let budget = max_attempts(&retry_now());
         assert!(sent.is_err());
-        assert_eq!(attempt, MAX_ATTEMPTS);
-        assert_eq!(numbers(&attempts), (1..=MAX_ATTEMPTS).collect::<Vec<_>>());
+        assert_eq!(attempt, budget);
+        assert_eq!(numbers(&attempts), (1..=budget).collect::<Vec<_>>());
     }
 
     #[tokio::test]
