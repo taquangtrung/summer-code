@@ -13,7 +13,8 @@
 use std::time::{Duration, Instant};
 
 use journal::Outcome;
-use sandbox::{CommandOutcome, CommandOutput, ToolCx};
+use sandbox::{AuthorizedCommand, CommandOutcome, CommandOutput, ToolCx};
+use tokio_util::sync::CancellationToken;
 
 // ========================================================================
 // Constants
@@ -33,16 +34,39 @@ const SLOW_COMMAND: Duration = Duration::from_secs(10);
 
 /// Spawn `program` through the broker and run it to completion.
 pub(crate) async fn run_command(cx: &ToolCx, program: &str, args: &[String]) -> Outcome {
-    let handle = match cx.broker.exec(program, args).await {
-        Ok(handle) => handle,
-        Err(denied) => {
-            return Outcome::Denied {
-                reason: denied.reason,
-            };
-        }
-    };
+    match authorize(cx, program, args).await {
+        Ok(handle) => finish(program, handle, &cx.cancel).await,
+        Err(denied) => denied,
+    }
+}
+
+/// Ask the broker for `program`, which prompts, journals and spawns it, or the
+/// denial as the outcome to report.
+///
+/// Separate from [`finish`] so a background job is authorized inside the call
+/// that asked for it: a permission prompt arriving later, from a task the
+/// model has stopped thinking about, would be one the user cannot place.
+pub(crate) async fn authorize(
+    cx: &ToolCx,
+    program: &str,
+    args: &[String],
+) -> Result<AuthorizedCommand, Outcome> {
+    cx.broker
+        .exec(program, args)
+        .await
+        .map_err(|denied| Outcome::Denied {
+            reason: denied.reason,
+        })
+}
+
+/// Run an authorized `program` to completion and render what it did.
+pub(crate) async fn finish(
+    program: &str,
+    handle: AuthorizedCommand,
+    cancel: &CancellationToken,
+) -> Outcome {
     let started = Instant::now();
-    match handle.run(&cx.cancel).await {
+    match handle.run(cancel).await {
         Ok(CommandOutcome::Exited(output)) => Outcome::Ok {
             content: format_output(&output, started.elapsed()),
         },

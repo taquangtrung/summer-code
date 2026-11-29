@@ -1,6 +1,6 @@
 {
   "name": "shell",
-  "description": "Run a command line with `{program} {flag}` and return its output and exit status. Write the command in {program} syntax. A command is stopped after {default_timeout} seconds; for a longer build or test suite, pass `timeout_secs` (at most {max_timeout}).",
+  "description": "Run a command line with `{program} {flag}` and return its output and exit status. Write the command in {program} syntax. A command is stopped after {timeout} seconds; pass `timeout_secs` to stop it sooner. For a test suite or build that may take more than a minute, pass `background: true`: the call returns a job id at once, the command keeps running for up to {job_max} seconds while you carry on, and `shell_output` reads its result. Independent commands started as separate background jobs run at the same time.",
   "input_schema": {
     "type": "object",
     "properties": {
@@ -9,6 +9,10 @@
         "type": "integer",
         "minimum": 1,
         "description": "Seconds before the command is stopped."
+      },
+      "background": {
+        "type": "boolean",
+        "description": "Run the command as a background job and return its id instead of waiting for it."
       }
     },
     "required": ["command"]

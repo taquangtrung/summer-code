@@ -15,7 +15,8 @@ use journal::Outcome;
 use sandbox::{OpenError, ToolCx, resolve};
 use serde_json::Value;
 
-use crate::command::run_command;
+use crate::command::{authorize, run_command};
+use crate::jobs::Jobs;
 use crate::shell::ShellSpec;
 use query::outline;
 
@@ -39,24 +40,32 @@ const SHELL_FLAG_PLACEHOLDER: &str = "{flag}";
 /// What `shell.json` writes where the shell's program name belongs.
 const SHELL_PROGRAM_PLACEHOLDER: &str = "{program}";
 
-/// What `shell.json` writes where [`SHELL_DEFAULT_TIMEOUT`] belongs.
-const SHELL_DEFAULT_TIMEOUT_PLACEHOLDER: &str = "{default_timeout}";
+/// What `shell.json` writes where [`SHELL_TIMEOUT`] belongs.
+const SHELL_TIMEOUT_PLACEHOLDER: &str = "{timeout}";
 
-/// What `shell.json` writes where [`SHELL_MAX_TIMEOUT`] belongs.
-const SHELL_MAX_TIMEOUT_PLACEHOLDER: &str = "{max_timeout}";
+/// What `shell.json` writes where [`JOB_MAX_RUNTIME`] belongs.
+const JOB_MAX_RUNTIME_PLACEHOLDER: &str = "{job_max}";
 
-/// How long a command line runs when the call names no `timeout_secs`.
+/// How long a command line runs when the call names no `timeout_secs`, and the
+/// most it may ask for.
 ///
 /// **Not the dispatcher's two minutes**, which is sized for a read or a grep. A
 /// `make check` or a workspace `cargo test` routinely runs past that, and a
 /// build killed at the cap leaves the model working around the harness: it
 /// redirects to a log file, polls it over several turns, and reads a truncated
 /// tail. Sessions on this repository did exactly that.
-const SHELL_DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
+///
+/// **Also the ceiling, since anything longer belongs in the background.** A
+/// blocking call held the turn for up to half an hour before jobs existed, and
+/// benchmark sessions spent most of their time in exactly such calls.
+const SHELL_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// The most a call may ask for. Bounded so a stuck command the model believes
-/// is slow still ends inside one sitting rather than holding the turn forever.
-const SHELL_MAX_TIMEOUT: Duration = Duration::from_secs(1800);
+/// The longest a background job runs, and what one gets when the call names no
+/// `timeout_secs`. Bounded so a hung job still ends inside one sitting.
+const JOB_MAX_RUNTIME: Duration = Duration::from_secs(1800);
+
+/// The argument that asks for a background job.
+const BACKGROUND_ARG: &str = "background";
 
 /// The argument a call names its own timeout with.
 const TIMEOUT_ARG: &str = "timeout_secs";
@@ -123,6 +132,7 @@ pub struct Grep {
 
 /// Run a shell command line.
 pub struct Shell {
+    jobs: Arc<Jobs>,
     shell: ShellSpec,
     spec: ToolSpec,
 }
@@ -703,14 +713,34 @@ impl Shell {
             .replace(SHELL_PROGRAM_PLACEHOLDER, &shell.program)
             .replace(SHELL_FLAG_PLACEHOLDER, &shell.flag)
             .replace(
-                SHELL_DEFAULT_TIMEOUT_PLACEHOLDER,
-                &SHELL_DEFAULT_TIMEOUT.as_secs().to_string(),
+                SHELL_TIMEOUT_PLACEHOLDER,
+                &SHELL_TIMEOUT.as_secs().to_string(),
             )
             .replace(
-                SHELL_MAX_TIMEOUT_PLACEHOLDER,
-                &SHELL_MAX_TIMEOUT.as_secs().to_string(),
+                JOB_MAX_RUNTIME_PLACEHOLDER,
+                &JOB_MAX_RUNTIME.as_secs().to_string(),
             );
-        Self { shell, spec }
+        Self {
+            jobs: Arc::new(Jobs::new()),
+            shell,
+            spec,
+        }
+    }
+
+    /// The jobs this shell starts, for the `shell_output` tool that reads them.
+    pub(crate) fn jobs(&self) -> Arc<Jobs> {
+        self.jobs.clone()
+    }
+
+    /// The call's `timeout_secs`, or `default` when it names none, clamped to
+    /// `max`.
+    ///
+    /// Clamped rather than refused: a model asking for an hour wants "long", and
+    /// failing the call over the number costs a turn to learn the cap.
+    fn limit(args: &Value, default: Duration, max: Duration) -> Duration {
+        args.get(TIMEOUT_ARG)
+            .and_then(Value::as_u64)
+            .map_or(default, |asked| Duration::from_secs(asked).min(max))
     }
 }
 
@@ -730,20 +760,33 @@ impl Tool for Shell {
         let Some(command) = args.get("command").and_then(Value::as_str) else {
             return missing("command");
         };
-        run_command(cx, &self.shell.program, &self.shell.argv(command)).await
+        let argv = self.shell.argv(command);
+        if !args
+            .get(BACKGROUND_ARG)
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return run_command(cx, &self.shell.program, &argv).await;
+        }
+        let handle = match authorize(cx, &self.shell.program, &argv).await {
+            Ok(handle) => handle,
+            Err(denied) => return denied,
+        };
+        let limit = Self::limit(&args, JOB_MAX_RUNTIME, JOB_MAX_RUNTIME);
+        match self.jobs.start(&self.shell.program, handle, limit) {
+            Ok(id) => Outcome::Ok {
+                content: format!(
+                    "[started background job {id}; read its result with shell_output]\n"
+                ),
+            },
+            Err(refused) => refused,
+        }
     }
 
-    /// The call's `timeout_secs`, clamped to `SHELL_MAX_TIMEOUT`, or
-    /// `SHELL_DEFAULT_TIMEOUT` when it names none.
-    ///
-    /// Clamped rather than refused: a model asking for an hour wants "long", and
-    /// failing the call over the number costs a turn to learn the cap.
+    /// How long the call itself may run. A background call only starts its
+    /// job, so the job's own limit is not this.
     fn timeout(&self, args: &Value) -> Option<Duration> {
-        let asked = args
-            .get(TIMEOUT_ARG)
-            .and_then(Value::as_u64)
-            .map(Duration::from_secs);
-        Some(asked.map_or(SHELL_DEFAULT_TIMEOUT, |asked| asked.min(SHELL_MAX_TIMEOUT)))
+        Some(Self::limit(args, SHELL_TIMEOUT, SHELL_TIMEOUT))
     }
 }
 
@@ -1137,11 +1180,11 @@ mod tests {
         let shell = Shell::new();
         assert_eq!(
             shell.timeout(&json!({ "command": "make check" })),
-            Some(SHELL_DEFAULT_TIMEOUT)
+            Some(SHELL_TIMEOUT)
         );
         assert_eq!(
             shell.timeout(&json!({ "command": "make check", "timeout_secs": 3600 })),
-            Some(SHELL_MAX_TIMEOUT)
+            Some(SHELL_TIMEOUT)
         );
         assert_eq!(
             shell.timeout(&json!({ "command": "sleep 5", "timeout_secs": 5 })),
@@ -1151,13 +1194,13 @@ mod tests {
 
     #[test]
     fn the_shell_description_names_its_timeouts() {
-        // An unfilled placeholder reaches the model as `{max_timeout}`, which
-        // it can only guess at.
+        // An unfilled placeholder reaches the model as `{job_max}`, which it
+        // can only guess at.
         let shell = Shell::new();
         let description = &shell.spec().description;
         assert!(!description.contains('{'), "{description}");
         assert!(
-            description.contains(&SHELL_MAX_TIMEOUT.as_secs().to_string()),
+            description.contains(&JOB_MAX_RUNTIME.as_secs().to_string()),
             "{description}"
         );
     }

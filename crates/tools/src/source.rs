@@ -52,6 +52,8 @@ impl Builtin {
     /// an ablation arm that turned the gate off in the engine but left the tool
     /// advertising the mode would be two different setups sharing a label.
     pub fn with_mechanisms(mechanisms: Mechanisms, shell: ShellSpec) -> Self {
+        let shell = crate::builtin::Shell::with_shell(shell);
+        let shell_output = crate::ShellOutput::new(shell.jobs());
         Self {
             tools: vec![
                 Arc::new(crate::builtin::Read::with_skeleton(
@@ -60,7 +62,8 @@ impl Builtin {
                 Arc::new(crate::builtin::Edit::new()),
                 Arc::new(crate::builtin::Grep::new()),
                 Arc::new(crate::GlobTool::new()),
-                Arc::new(crate::builtin::Shell::with_shell(shell)),
+                Arc::new(shell),
+                Arc::new(shell_output),
                 Arc::new(crate::builtin::GitTool::new(Arc::new(crate::Git::new()))),
                 Arc::new(crate::builtin::Symbols::new()),
                 Arc::new(crate::GraphTool::new()),
@@ -131,6 +134,7 @@ mod tests {
                 "grep",
                 "glob",
                 "shell",
+                "shell_output",
                 "git",
                 "symbols",
                 "graph",

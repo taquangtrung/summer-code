@@ -1,0 +1,16 @@
+{
+  "name": "shell_output",
+  "description": "Read the result of a background `shell` job. Returns the job's output and exit status once it has finished, or a note that it is still running. Pass `wait_secs` to wait up to that long (at most 600) for it to finish instead of polling.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "job": { "type": "integer", "minimum": 1, "description": "The job id `shell` returned." },
+      "wait_secs": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Seconds to wait for the job to finish before returning. Defaults to 0."
+      }
+    },
+    "required": ["job"]
+  }
+}
