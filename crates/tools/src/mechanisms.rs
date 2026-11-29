@@ -36,6 +36,9 @@ pub enum Mechanism {
     /// The screen that refuses an edit to a path whose configured skill the
     /// session has not loaded.
     SkillGate,
+    /// Clearing old tool output from the window, in batches, once enough of
+    /// it has built up. The journal keeps every result whole.
+    StaleResults,
     /// The compiler check at the end of a turn that edited code, whose
     /// diagnostics are fed back for self-correction.
     VerifyGate,
@@ -58,6 +61,7 @@ pub struct Mechanisms {
     pub plan_gate: bool,
     pub skeleton_reads: bool,
     pub skill_gate: bool,
+    pub stale_results: bool,
     pub verify_gate: bool,
 }
 
@@ -72,11 +76,12 @@ pub struct UnknownMechanism(String);
 impl Mechanism {
     /// Every mechanism, in the order the ablation runs them. One arm per
     /// entry, plus the all-on control, is the whole matrix.
-    pub const ALL: [Mechanism; 5] = [
+    pub const ALL: [Mechanism; 6] = [
         Mechanism::CompactionSummaries,
         Mechanism::PlanGate,
         Mechanism::SkeletonReads,
         Mechanism::SkillGate,
+        Mechanism::StaleResults,
         Mechanism::VerifyGate,
     ];
 
@@ -87,6 +92,7 @@ impl Mechanism {
             Mechanism::PlanGate => "plan-gate",
             Mechanism::SkeletonReads => "skeleton-reads",
             Mechanism::SkillGate => "skill-gate",
+            Mechanism::StaleResults => "stale-results",
             Mechanism::VerifyGate => "verify-gate",
         }
     }
@@ -119,6 +125,7 @@ impl std::str::FromStr for Mechanism {
             "plan-gate" => Ok(Mechanism::PlanGate),
             "skeleton-reads" => Ok(Mechanism::SkeletonReads),
             "skill-gate" => Ok(Mechanism::SkillGate),
+            "stale-results" => Ok(Mechanism::StaleResults),
             "verify-gate" => Ok(Mechanism::VerifyGate),
             other => Err(UnknownMechanism(other.to_string())),
         }
@@ -138,6 +145,7 @@ impl Default for Mechanisms {
             plan_gate: true,
             skeleton_reads: true,
             skill_gate: true,
+            stale_results: true,
             verify_gate: true,
         }
     }
@@ -156,6 +164,7 @@ impl Mechanisms {
             Mechanism::PlanGate => self.plan_gate = false,
             Mechanism::SkeletonReads => self.skeleton_reads = false,
             Mechanism::SkillGate => self.skill_gate = false,
+            Mechanism::StaleResults => self.stale_results = false,
             Mechanism::VerifyGate => self.verify_gate = false,
         }
     }

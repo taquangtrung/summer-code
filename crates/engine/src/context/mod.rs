@@ -38,6 +38,10 @@
 //!
 //! [sc]: crate::EngineBuilder::summarize_compactions
 
+use std::borrow::Cow;
+use std::collections::VecDeque;
+
+use journal::Outcome;
 use provider::{Provider, TurnMessage, TurnTool, context_window_for};
 
 use crate::session::{Entry, HistoryEntry, history_to_messages};
@@ -45,6 +49,29 @@ use crate::session::{Entry, HistoryEntry, history_to_messages};
 // ========================================================================
 // Constants
 // ========================================================================
+
+/// Tokens of tool output the window may carry before a batch of it is cleared.
+///
+/// **Cleared in batches, not one result at a time, because of the prompt
+/// cache.** The cache matches a prefix, so changing an old result re-bills
+/// everything after it at the write rate. Clearing each result as it ages
+/// would move that point every round and rewrite the recent window every time;
+/// clearing all but the newest few once this much has built up moves it once,
+/// and the prefix holds still until the next batch.
+const CLEAR_TRIGGER_TOKENS: usize = 40_000;
+
+/// The newest tool results a batch keeps whole: the ones the model is still
+/// reasoning about.
+const KEEP_RECENT_RESULTS: usize = 6;
+
+/// A result shorter than this is kept even when its batch clears: the stub
+/// would save next to nothing and the model would lose the exit status.
+const CLEAR_MIN_TOKENS: usize = 64;
+
+/// What a cleared result says instead, so the model knows the output existed
+/// and how to get it back.
+const CLEARED_RESULT: &str =
+    "[output cleared from context to save tokens; rerun the call if you need it again]";
 
 /// The cheap local estimate the plan packs with (bytes per token). The real
 /// count comes from `Provider::count_tokens`, which the engine verifies with
@@ -173,14 +200,21 @@ impl ContextManager {
 
     /// Plan the window for this turn. If the estimate overflows the budget and
     /// the history has a droppable middle, `compact` proposes dropping it; the
-    /// engine applies the compaction and calls this again.
+    /// engine applies the compaction and calls this again. With `clear_stale`,
+    /// old tool output is cleared from the window first (see
+    /// [`clear_stale_results`]); the history itself is never changed.
     pub(crate) fn plan(
         &self,
         history: &[HistoryEntry],
         system: &str,
         tools: &[TurnTool],
+        clear_stale: bool,
     ) -> WindowPlan {
-        let window = history_to_messages(history);
+        let window = if clear_stale {
+            history_to_messages(&clear_stale_results(history))
+        } else {
+            history_to_messages(history)
+        };
         let estimate = estimate_tokens(system, tools, &window);
         let compact = if estimate > self.pack_budget() {
             self.compact_now(history)
@@ -291,6 +325,74 @@ fn pair_boundary(history: &[HistoryEntry], mut end: usize) -> usize {
 /// system prompt, tool definitions, and messages. This is what the plan packs
 /// against; `Provider::count_tokens` is the exact count the engine verifies
 /// with before sending.
+/// `history` with old tool output replaced by [`CLEARED_RESULT`], once enough
+/// of it has built up.
+///
+/// **Decided by walking the history from the start, so a decision never
+/// changes once made.** Each result joins a queue as the walk reaches it; when
+/// the queue passes [`CLEAR_TRIGGER_TOKENS`], everything but the newest
+/// [`KEEP_RECENT_RESULTS`] is cleared. A later round walks the same prefix and
+/// reaches the same decisions for it, so the window's prefix (and the cache
+/// built on it) changes only when a new batch clears. Being a function of the
+/// history alone is also what keeps replay and resume exact: the window is
+/// derived, as the module docs require, not remembered.
+///
+/// Only the window changes. The journal keeps every result whole, and the
+/// call each stub answers stays in place, so every `tool_use` still has its
+/// `tool_result`.
+pub(crate) fn clear_stale_results(history: &[HistoryEntry]) -> Cow<'_, [HistoryEntry]> {
+    let mut kept: VecDeque<(usize, usize)> = VecDeque::new();
+    let mut kept_tokens = 0;
+    let mut cleared = Vec::new();
+    for (index, entry) in history.iter().enumerate() {
+        let Entry::Tool { outcome, .. } = &entry.entry else {
+            continue;
+        };
+        let tokens = outcome_text(outcome).len() / BYTES_PER_TOKEN;
+        kept.push_back((index, tokens));
+        kept_tokens += tokens;
+        if kept_tokens > CLEAR_TRIGGER_TOKENS {
+            while kept.len() > KEEP_RECENT_RESULTS {
+                let Some((old, old_tokens)) = kept.pop_front() else {
+                    break;
+                };
+                kept_tokens -= old_tokens;
+                if old_tokens >= CLEAR_MIN_TOKENS {
+                    cleared.push(old);
+                }
+            }
+        }
+    }
+    if cleared.is_empty() {
+        return Cow::Borrowed(history);
+    }
+    let mut window = history.to_vec();
+    for index in cleared {
+        if let Entry::Tool { outcome, .. } = &mut window[index].entry {
+            // Same kind as the result it replaces, so a failure still reads
+            // as one to the model.
+            let stub = CLEARED_RESULT.to_string();
+            *outcome = match outcome {
+                Outcome::Ok { .. } => Outcome::Ok { content: stub },
+                Outcome::Err { .. } => Outcome::Err { message: stub },
+                Outcome::Denied { .. } => Outcome::Denied { reason: stub },
+                Outcome::TimedOut => Outcome::TimedOut,
+            };
+        }
+    }
+    Cow::Owned(window)
+}
+
+/// The text a tool outcome puts in front of the model.
+fn outcome_text(outcome: &Outcome) -> &str {
+    match outcome {
+        Outcome::Ok { content } => content,
+        Outcome::Err { message } => message,
+        Outcome::Denied { reason } => reason,
+        Outcome::TimedOut => "",
+    }
+}
+
 pub(crate) fn estimate_tokens(system: &str, tools: &[TurnTool], messages: &[TurnMessage]) -> u32 {
     let mut bytes = system.len();
     for tool in tools {
@@ -410,11 +512,88 @@ mod tests {
         history
     }
 
+    /// A tool result `bytes` long.
+    fn result(call: &str, bytes: usize) -> HistoryEntry {
+        HistoryEntry {
+            entry: Entry::Tool {
+                call: CallId::new(call.into()),
+                outcome: Outcome::Ok {
+                    content: "x".repeat(bytes),
+                },
+            },
+            ids: vec![],
+        }
+    }
+
+    /// Which result entries a cleared window stubbed out.
+    fn cleared(window: &[HistoryEntry]) -> Vec<usize> {
+        window
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                matches!(&entry.entry, Entry::Tool { outcome: Outcome::Ok { content }, .. }
+                    if content == CLEARED_RESULT)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// `count` results, each a tenth of the trigger, after a task message.
+    fn growing(count: usize) -> Vec<HistoryEntry> {
+        let bytes = CLEAR_TRIGGER_TOKENS * BYTES_PER_TOKEN / 10;
+        std::iter::once(user("task"))
+            .chain((0..count).map(|n| result(&format!("c{n}"), bytes)))
+            .collect()
+    }
+
+    #[test]
+    fn output_below_the_trigger_is_left_alone() {
+        // Clearing has a cost (a re-read, a cache rewrite); short sessions,
+        // the common case, must not pay it.
+        let history = growing(9);
+        assert!(matches!(clear_stale_results(&history), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn past_the_trigger_all_but_the_newest_results_are_cleared() {
+        let history = growing(11);
+        let window = clear_stale_results(&history);
+        let stubbed = cleared(&window);
+        // Entry 0 is the task; results are 1..=11, and the newest are kept.
+        assert_eq!(stubbed, (1..=11 - KEEP_RECENT_RESULTS).collect::<Vec<_>>());
+        assert_eq!(window.len(), history.len(), "no call loses its result");
+    }
+
+    #[test]
+    fn a_decision_once_made_survives_every_later_round() {
+        // The property the prompt cache depends on: walking a longer history
+        // never clears something new inside a prefix already sent, except by
+        // starting a new batch, and never restores what it cleared.
+        let full = growing(40);
+        let mut previous: Vec<usize> = Vec::new();
+        for len in 1..=full.len() {
+            let now = cleared(&clear_stale_results(&full[..len]));
+            assert!(
+                previous.iter().all(|index| now.contains(index)),
+                "a cleared result came back at length {len}"
+            );
+            previous = now;
+        }
+    }
+
+    #[test]
+    fn a_short_result_is_kept_even_when_its_batch_clears() {
+        // Its stub would save nothing, and it is usually an exit status.
+        let mut history = growing(11);
+        history[2] = result("short", CLEAR_MIN_TOKENS * BYTES_PER_TOKEN / 2);
+        assert!(!cleared(&clear_stale_results(&history)).contains(&2));
+    }
+
     #[test]
     fn a_short_history_fits_without_compaction() {
         let context = ContextManager::new(10_000, 40);
         let history = vec![user("hi"), model("hello")];
-        let plan = context.plan(&history, "system", &[]);
+        let plan = context.plan(&history, "system", &[], false);
         assert!(plan.compact.is_none(), "a short history should fit");
         assert_eq!(plan.window.len(), 2);
     }
@@ -423,7 +602,7 @@ mod tests {
     fn an_overflowing_history_proposes_compaction() {
         let context = ContextManager::new(2_000, 2);
         let history = big_history(10);
-        let plan = context.plan(&history, "system", &[]);
+        let plan = context.plan(&history, "system", &[], false);
         let compaction = plan.compact.expect("overflow should compact");
         // The first user message survives; the recent window survives; the
         // middle is dropped.

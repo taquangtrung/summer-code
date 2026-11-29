@@ -78,7 +78,12 @@ impl Engine {
         let tools = self.tool_defs();
         let sys_prompt = self.system_prompt.clone();
         loop {
-            let plan = self.context.plan(&self.history, &sys_prompt, &tools);
+            let plan = self.context.plan(
+                &self.history,
+                &sys_prompt,
+                &tools,
+                self.mechanisms.stale_results,
+            );
             if let Some(compaction) = plan.compact {
                 self.apply_compaction(compaction).await?;
                 continue;
