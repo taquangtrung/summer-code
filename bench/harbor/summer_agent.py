@@ -118,6 +118,10 @@ class SummerOptions(InstalledAgentOptions):
         default=None,
         description="Reasoning effort, low to max. Unset sends none: the model's own default.",
     )
+    show_thinking: Annotated[bool, Cli("--show-thinking")] = Field(
+        default=False,
+        description="Record summarized thinking text in the journals, to read what a run reasoned about.",
+    )
 
 
 # ========================================================================

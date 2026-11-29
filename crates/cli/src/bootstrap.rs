@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::channel;
 
 use engine::{BrokerBuilder, Limits, Prompter, SnapshotSink, Snapshots};
-use provider::{Effort, ProviderConfig, ProviderId, UnknownProviderId};
+use provider::{Display, Effort, ProviderConfig, ProviderId, UnknownProviderId};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tools::SkillRegistry;
 
@@ -132,7 +132,14 @@ impl Bootstrap {
         // client wants a reactor; only the config is resolved here.
         let provider_config = credentials::credential_for(provider_id)?
             .map(|auth| ProviderConfig::for_profile(provider_id.profile(), model.as_deref(), auth))
-            .transpose()?;
+            .transpose()?
+            .map(|config| {
+                if args.show_thinking {
+                    config.with_display(Display::Summarized)
+                } else {
+                    config
+                }
+            });
         if provider_config.is_none() {
             warn_no_credential(provider_id);
         }

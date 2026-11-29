@@ -51,6 +51,11 @@ pub(crate) const MODEL_FLAG: &str = "--model";
 /// effort sweep on a benchmark needs it per run, without editing a config file.
 pub(crate) const EFFORT_FLAG: &str = "--effort";
 
+/// Asks for summarized thinking text, so the journal records what the model
+/// reasoned about rather than only the signature. Thinking is billed either
+/// way; this is what makes a run's thinking readable afterwards.
+pub(crate) const SHOW_THINKING_FLAG: &str = "--show-thinking";
+
 /// Raises or lowers how many model round-trips one turn may take before it
 /// stops with a limit. A long unattended task, such as a benchmark run, needs
 /// more than the default an interactive turn gets.
@@ -86,6 +91,7 @@ const PRESENCE_FLAGS: &[&str] = &[
     PLAIN_FLAG,
     PRINT_FLAG,
     PRINT_FLAG_SHORT,
+    SHOW_THINKING_FLAG,
     VERSION_FLAG,
     VERSION_FLAG_SHORT,
 ];
@@ -122,6 +128,7 @@ pub(crate) struct Args {
     pub(crate) model: Option<String>,
     pub(crate) plain: bool,
     pub(crate) provider: Option<String>,
+    pub(crate) show_thinking: bool,
 }
 
 /// What the command line asked for, resolved before anything else is read.
@@ -181,6 +188,7 @@ pub(crate) fn resolve_request(args: &[String]) -> Result<Requested, String> {
             match arg {
                 CONTINUE_FLAG | CONTINUE_FLAG_SHORT => parsed.continue_session = true,
                 PLAIN_FLAG => parsed.plain = true,
+                SHOW_THINKING_FLAG => parsed.show_thinking = true,
                 _ => {}
             }
             at += 1;
@@ -237,6 +245,7 @@ pub(crate) fn usage_text() -> String {
             &format!("{EFFORT_FLAG} <low|medium|high|xhigh|max>"),
             "reasoning effort for this session",
         ),
+        usage_line(SHOW_THINKING_FLAG, "record the model's thinking as text"),
         usage_line(&format!("{KEYMAP_FLAG} <emacs|vim>"), "input editor keymap"),
         String::new(),
         "Headless, with --print:".to_string(),
