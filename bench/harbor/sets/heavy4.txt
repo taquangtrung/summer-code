@@ -1,0 +1,7 @@
+# The four long Terminal-Bench 2.1 tasks the A/B arms ran on: each takes a
+# strong model tens of thousands of output tokens, so they separate arms on
+# cost as well as on pass rate.
+schemelike-metacircular-eval
+regex-chess
+cobol-modernization
+make-mips-interpreter

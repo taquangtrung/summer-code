@@ -53,6 +53,52 @@ The adapter takes options through `HARBOR_ARGS="--ak name=value"`:
 | `show_thinking` | `false` | Record summarized thinking text in the session journals, so a run's reasoning can be read afterwards |
 | `root` | the task's working directory | Where summer runs; its file tools reach nothing outside it, so try `--ak root=/` for tasks that edit system files |
 
+## Eval
+
+`make harbor` is one run. One run is not enough to decide anything: on these tasks a rerun differs by up to 1.8x in tokens and flips pass to fail. `make eval` runs one arm (a model, optionally an effort and an advisor) on a fixed task set, several attempts per task, and prints a report; `make eval-report` puts arms side by side.
+
+```bash
+make eval MODEL=anthropic/claude-sonnet-5-5
+make eval MODEL=zai/glm-5.3-flash ADVISOR=zai/glm-5.4 SET=cheap20
+make eval MODEL=anthropic/claude-sonnet-5-5 DRY_RUN=1   # print the checks and the command only
+```
+
+Task sets are files in `sets/`, one Terminal-Bench 2.1 task per line, `#` for comments: `heavy4` (four long tasks that separate arms on cost) and `cheap20` (twenty cheap ones, for a broad pass rate).
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `MODEL` | required | `provider/model` the arm runs |
+| `SET` | `heavy4` | A set name in `sets/`, or a path to a set file |
+| `ATTEMPTS` | `3` | Runs of every task |
+| `JOBS` | `2` for `zai/*`, `4` otherwise | Trials at once |
+| `EFFORT` | unset | The adapter's `effort` |
+| `ADVISOR` | unset | The adapter's `advisor`, on the same provider as `MODEL` |
+| `NAME` | from set, model, effort, advisor | The job's directory under `jobs/` |
+| `BINARY` | the static build | The summer to install; given, `make eval` skips `make static` |
+| `HARBOR_ARGS` | none | More `harbor run` flags |
+| `RESUME` | unset | `1` finishes an existing job with `harbor job resume` |
+| `NETWORK_BUDGET` | `28` | Docker bridge networks allowed in use at once |
+
+A key missing from the environment (`ANTHROPIC_API_KEY`, `ZAI_API_KEY`) is read from the keychain entry `/login` writes: service `summer-code`, account `anthropic` or `zai`. Before anything starts, `scripts/eval.sh` guards against the failures earlier runs hit:
+
+- **Stale networks.** Every trial gets a Docker network, and runs that were killed leave theirs behind; with four jobs at once, Docker ran out of address pools and every trial in two jobs failed at setup. The script removes `*__env_default` networks that have no containers, then refuses to start if the networks in use plus `JOBS` would pass `NETWORK_BUDGET` (Docker's default pools hold about 31).
+- **Rate limits.** Z.ai limits concurrent sessions per key: six at once lost 10 of 12 trials. Hence `JOBS=2` for `zai/*`.
+- **Mixed results.** A `NAME` that already exists under `jobs/` is refused, so two arms never share a directory; `RESUME=1` resumes it from its own `config.json` instead.
+- **A cross-provider advisor.** The adapter forwards only the executor's key, so an advisor on another provider would never be offered; the script refuses the arm.
+
+The report counts each finished trial once, by its first matching class: **solved** (reward 1, even after a timeout), **rate limited** or **truncated** (summer's error text says so), **timeout** (`AgentTimeoutError`), **infra** (any other exception, such as a `docker compose` failure), else **failed**. Every pass rate carries its Wilson 95% interval, which at twelve trials is wide: 12/12 is 76-100%. Cost is `n/a` when any trial has no price, since a partial sum would flatter the arm. Claude Code jobs report the same way, without the two classes that read summer's answer.
+
+Compare arms by job name, or point `JOBS_DIR` at another checkout's jobs:
+
+```bash
+make eval MODEL=anthropic/claude-sonnet-5-5 NAME=sonnet-a
+make eval MODEL=anthropic/claude-haiku-4-5 NAME=haiku-a
+make eval-report JOBS_LIST="sonnet-a haiku-a"
+python3 bench/harbor/report.py --jobs-dir ../other/bench/harbor/jobs sonnet-a haiku-a
+```
+
+The report prints an arms table, an outcomes table (solved, pass rate, interval, and each failure class), a cost table (mean output tokens, total cost, cost per solve, advisor cost), and a per-task table of solved/attempts for every arm. `uvx pytest bench/harbor/test_report.py` tests the classification and the interval.
+
 ## Cost
 
 Every trial is a full agent run against the API. Start with `TASKS=5` and read `result.json` and the cost in `harbor view` before running a whole dataset. Compare harnesses on the same model: run Harbor's own `claude-code` agent (`-a claude-code`) with the same `-m` for the baseline.

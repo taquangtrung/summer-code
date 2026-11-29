@@ -1,0 +1,22 @@
+# Twenty Terminal-Bench 2.1 tasks that are cheap per trial, for a broad pass
+# rate at a low cost. Includes the heavy4 tasks so the two sets overlap.
+kv-store-grpc
+openssl-selfsigned-cert
+pypi-server
+regex-chess
+schemelike-metacircular-eval
+torch-pipeline-parallelism
+torch-tensor-parallelism
+write-compressor
+cancel-async-tasks
+make-mips-interpreter
+fix-ocaml-gc
+custom-memory-heap-crash
+build-cython-ext
+polyglot-c-py
+merge-diff-arc-agi-task
+git-multibranch
+sqlite-db-truncate
+log-summary-date-ranges
+largest-eigenval
+cobol-modernization

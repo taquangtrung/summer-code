@@ -69,7 +69,18 @@ TASKS ?=
 JOBS ?= 4
 HARBOR_ARGS ?=
 
+# What `make eval` runs is read by scripts/eval.sh from the environment, and
+# make exports only variables given on its command line or in the
+# environment, so the defaults above for SET, MODEL and JOBS (which mean other
+# things to `bench` and `harbor`) never reach it: unset, the script uses its
+# own (SET=heavy4, MODEL required, JOBS by provider). See bench/harbor/README.md.
+# The jobs `make eval-report` puts side by side, and where it looks for them.
+# Not JOBS, which is concurrency.
+JOBS_LIST ?=
+JOBS_DIR ?= bench/harbor/jobs
+
 .PHONY: build build-release dev bench ablate check check-platforms local-crates static harbor \
+        eval eval-report \
         install install-files installer stage deb uninstall clean help
 
 # Fails when Cargo would skip the local checkout the target builds against, as
@@ -118,6 +129,14 @@ static: ## Build a static Linux summer in Docker, for benchmark containers
 harbor: static ## Run a Harbor benchmark with summer (needs Docker, harbor, ANTHROPIC_API_KEY); DATASET=, MODEL=, TASKS=, JOBS=
 	PYTHONPATH=bench/harbor harbor run -d $(DATASET) -a summer_agent:Summer -m $(MODEL) \
 		-n $(JOBS) $(if $(TASKS),-l $(TASKS),) -o bench/harbor/jobs $(HARBOR_ARGS)
+
+# Builds the static binary first unless BINARY names one; a dry run needs none.
+eval: $(if $(BINARY)$(DRY_RUN),,static) ## Run one eval arm through Harbor, then report it; MODEL=, SET=, ATTEMPTS=, JOBS=, EFFORT=, ADVISOR=, NAME=, DRY_RUN=1
+	./scripts/eval.sh
+
+eval-report: ## Compare eval jobs side by side; JOBS_LIST="job1 job2", JOBS_DIR=
+	@if [ -z "$(JOBS_LIST)" ]; then echo "ERROR: name the jobs to compare: make eval-report JOBS_LIST=\"job1 job2\"" >&2; exit 1; fi
+	python3 bench/harbor/report.py --jobs-dir $(JOBS_DIR) $(JOBS_LIST)
 
 check-platforms: local-crates ## Compile-check against Windows and macOS (needs `rustup target add`)
 	./scripts/check-platforms.sh
