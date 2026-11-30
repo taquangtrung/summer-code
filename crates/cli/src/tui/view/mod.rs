@@ -64,13 +64,21 @@ const CONTEXT_WARNING_PERCENT: u64 = 80;
 
 const PERCENT: u64 = 100;
 
-/// The two pointers the welcome banner ends with. Every other key lives in the
-/// `?` cheat sheet: a wall of tips above the prompt read as clutter.
+/// The pointers the welcome card ends with. Every other key lives in the `?`
+/// cheat sheet: a wall of tips above the prompt read as clutter. Selecting a
+/// section is named because nothing on screen suggests it.
 const WELCOME_HINTS: &[(&str, &str)] = &[
     ("/help", "commands"),
     ("?", "shortcuts"),
+    ("alt+↑", "sections"),
     ("ctrl+o", "expand output"),
 ];
+
+/// The one line under the name on the welcome card: what this is.
+const WELCOME_TAGLINE: &str = "a lightweight coding agent";
+
+/// Columns between the welcome card's frame and its text, on each side.
+const WELCOME_PADDING: usize = 1;
 
 /// The tool whose results are diffs, and which the transcript shows unfolded.
 pub(crate) const EDIT_TOOL: &str = "edit";
@@ -1539,31 +1547,93 @@ fn context_warning(state: &TuiState) -> Option<Line<'static>> {
 /// since the transcript is drawn from the bottom up, so the banner sits at the
 /// top and the rows above the prompt stay empty.
 fn welcome_text(state: &TuiState, area: Rect) -> Text<'static> {
-    let accent = theme::accent();
     let dim = theme::muted();
-    let mut hints = Vec::new();
+    let mut hints = vec![Span::raw(FOLD_NONE)];
     for (index, (key, what)) in WELCOME_HINTS.iter().enumerate() {
         if index > 0 {
             hints.push(Span::styled(" · ", dim));
         }
-        hints.push(Span::styled(*key, dim.add_modifier(Modifier::BOLD)));
+        hints.push(Span::styled(
+            *key,
+            theme::marker().add_modifier(Modifier::BOLD),
+        ));
         hints.push(Span::styled(format!(" {what}"), dim));
     }
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled("✻ ", accent),
-            Span::styled("summer-code", accent),
+    // The model and mode are on the footer, always; the card says only what
+    // the footer does not.
+    let rows = [
+        vec![
+            Span::styled("✻ ", theme::accent()),
+            Span::styled("summer-code", theme::accent()),
             Span::styled(format!(" {}", env!("CARGO_PKG_VERSION")), dim),
-        ]),
-        // The model and mode are on the footer, always; the banner says only
-        // what the footer does not.
-        Line::from(Span::styled(state.status.cwd.clone(), dim)),
-        Line::from(hints),
+        ],
+        vec![
+            Span::raw(FOLD_NONE),
+            Span::styled(WELCOME_TAGLINE, dim.add_modifier(Modifier::ITALIC)),
+        ],
+        vec![
+            Span::raw(FOLD_NONE),
+            Span::styled(home_relative(&state.status.cwd), theme::secondary()),
+        ],
     ];
+    let mut lines = welcome_card(rows, area.width);
+    lines.push(Line::raw(""));
+    lines.push(Line::from(hints));
     let used = wrapped_height(&Text::from(lines.clone()), area.width);
     let gap = usize::from(area.height).saturating_sub(used);
     lines.extend(std::iter::repeat_n(Line::raw(""), gap));
     Text::from(lines)
+}
+
+/// `rows` in a rounded frame sized to the widest of them, or the rows alone
+/// when the window is too narrow for a frame around them.
+fn welcome_card(rows: [Vec<Span<'static>>; 3], width: u16) -> Vec<Line<'static>> {
+    let inner = rows
+        .iter()
+        .map(|row| row.iter().map(Span::width).sum::<usize>())
+        .max()
+        .unwrap_or(0)
+        + 2 * WELCOME_PADDING;
+    if inner + 2 > usize::from(width) {
+        return rows.into_iter().map(Line::from).collect();
+    }
+    let frame = theme::muted();
+    let pad = " ".repeat(WELCOME_PADDING);
+    let mut lines = vec![Line::from(Span::styled(
+        format!("╭{}╮", "─".repeat(inner)),
+        frame,
+    ))];
+    for row in rows {
+        let used: usize = row.iter().map(Span::width).sum();
+        let mut spans = vec![Span::styled("│", frame), Span::raw(pad.clone())];
+        spans.extend(row);
+        spans.push(Span::raw(" ".repeat(inner - used - WELCOME_PADDING)));
+        spans.push(Span::styled("│", frame));
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::from(Span::styled(
+        format!("╰{}╯", "─".repeat(inner)),
+        frame,
+    )));
+    lines
+}
+
+/// `path` with the home directory written `~`, the way a shell prompt shows it.
+fn home_relative(path: &str) -> String {
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"));
+    match home {
+        Ok(home) if !home.is_empty() && path.starts_with(&home) => {
+            let rest = &path[home.len()..];
+            if rest.is_empty() {
+                "~".to_string()
+            } else if rest.starts_with(std::path::MAIN_SEPARATOR) {
+                format!("~{rest}")
+            } else {
+                path.to_string()
+            }
+        }
+        _ => path.to_string(),
+    }
 }
 
 /// A plan as a checklist: a header counting the finished steps, then one row

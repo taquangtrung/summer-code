@@ -455,16 +455,59 @@ fn the_welcome_banner_sits_at_the_top_and_leaves_the_rows_above_the_prompt_empty
         .map(|row| row.iter().map(|cell| cell.symbol()).collect())
         .collect();
     assert!(
-        rows[0].contains("summer-code"),
-        "the banner is on top: {rows:?}"
+        rows[1].contains("summer-code"),
+        "the banner is on top, under its frame: {rows:?}"
     );
+    // The input box's top rule: the first rule row under the card's frame.
     let rule = rows
         .iter()
-        .position(|r| r.contains('─'))
+        .position(|r| r.starts_with('─'))
         .expect("the input box's top rule");
     assert!(
         rows[rule - 1].trim().is_empty(),
         "nothing crowds the prompt: {rows:?}"
+    );
+}
+
+#[test]
+fn the_welcome_card_frames_its_rows_or_drops_the_frame_when_narrow() {
+    let render = |width: u16| {
+        let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
+        let mut state = crate::tui::state::TuiState::new(status());
+        terminal
+            .draw(|frame| view(&mut state, &InputEditor::new(), frame))
+            .unwrap();
+        frame_rows(&terminal)
+    };
+    let rows = render(90);
+    assert!(rows[0].starts_with('╭'), "{rows:#?}");
+    let right = rows[0].trim_end().chars().count();
+    assert!(
+        rows[1..4]
+            .iter()
+            .all(|row| row.starts_with('│') && row.trim_end().chars().count() == right),
+        "every row closes on the same column: {rows:#?}"
+    );
+    assert!(rows[1].contains("summer-code"));
+    let narrow = render(20);
+    assert!(narrow[0].contains("summer-code"), "{narrow:#?}");
+}
+
+#[test]
+fn a_path_under_home_is_written_with_a_tilde() {
+    let Ok(home) = std::env::var("HOME") else {
+        return;
+    };
+    let sep = std::path::MAIN_SEPARATOR;
+    assert_eq!(
+        home_relative(&format!("{home}{sep}src")),
+        format!("~{sep}src")
+    );
+    assert_eq!(home_relative(&home), "~");
+    assert_eq!(
+        home_relative(&format!("{home}x")),
+        format!("{home}x"),
+        "a sibling, not a child"
     );
 }
 
