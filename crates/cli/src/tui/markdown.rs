@@ -440,7 +440,7 @@ pub fn highlight_code_line(line: &str, lang: Option<&str>) -> Vec<Span<'static>>
                 num_str.push(chars[i]);
                 i += 1;
             }
-            spans.push(Span::styled(num_str, Style::new().fg(Color::LightCyan)));
+            spans.push(Span::styled(num_str, Style::new().fg(Color::LightBlue)));
             continue;
         }
 

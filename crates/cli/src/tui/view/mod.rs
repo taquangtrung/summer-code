@@ -1758,7 +1758,7 @@ fn render_effort_slider(
 /// wall of `Auto-accepted:` lines held over the transcript for the whole turn;
 /// one line, replaced by each newer acceptance and dropped
 /// `AUTO_ACCEPT_TIMEOUT` later, keeps the fact visible without the wall.
-/// Cyan, not the banner's yellow: the two sit one row apart above the prompt,
+/// Blue, not the banner's yellow: the two sit one row apart above the prompt,
 /// and a held error already claims yellow's alarm weight -- this line is
 /// neither an error nor a result, just a running commentary on auto mode.
 /// Reports whether a row was drawn, so

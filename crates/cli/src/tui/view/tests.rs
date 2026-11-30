@@ -874,7 +874,7 @@ fn the_auto_acceptance_line_renders_above_the_prompt_then_leaves() {
     let note_fg = buf.content()[note_row * width + "auto: ".len()].fg;
     assert_eq!(
         note_fg,
-        Color::Cyan,
+        Color::Blue,
         "the acceptance note must not share the banner's alarm color"
     );
 

@@ -19,7 +19,7 @@ use ratatui::style::{Color, Modifier, Style};
 // ========================================================================
 
 /// What the accent is drawn in.
-const ACCENT: Color = Color::Cyan;
+const ACCENT: Color = Color::Blue;
 
 /// Secondary text: arguments, labels, values the eye reads second.
 const SECONDARY: Color = Color::Gray;
@@ -49,7 +49,7 @@ pub(crate) fn muted() -> Style {
 /// A highlighted row in a menu or picker, and a mode badge.
 pub(crate) fn selected() -> Style {
     Style::new()
-        .fg(Color::Black)
+        .fg(Color::White)
         .bg(ACCENT)
         .add_modifier(Modifier::BOLD)
 }
@@ -71,5 +71,5 @@ pub(crate) fn error() -> Style {
 
 /// Inline code in assistant text.
 pub(crate) fn code() -> Style {
-    Style::new().fg(Color::LightCyan)
+    Style::new().fg(Color::LightBlue)
 }
