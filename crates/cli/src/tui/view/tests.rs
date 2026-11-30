@@ -1011,7 +1011,7 @@ fn a_click_on_a_section_unfolds_it_and_a_second_folds_it() {
     let rows = frame_rows(&terminal);
     let header = rows
         .iter()
-        .position(|row| row.contains("Usage Dashboard …"))
+        .position(|row| row.contains("▸ Usage Dashboard"))
         .expect("the notice opens folded") as u16;
     let user_row = rows.iter().position(|row| row.contains("hi")).unwrap() as u16;
     assert!(!state.toggle_fold_at(user_row), "a prompt does not fold");
@@ -1040,7 +1040,7 @@ fn a_click_on_a_section_unfolds_it_and_a_second_folds_it() {
     assert!(
         frame_rows(&terminal)
             .iter()
-            .any(|row| row.contains("Usage Dashboard …")),
+            .any(|row| row.contains("▸ Usage Dashboard")),
         "folded again"
     );
 }
@@ -1131,7 +1131,7 @@ fn a_folded_notice_shows_its_first_line_and_how_many_more() {
         false,
     )
     .to_string();
-    assert_eq!(text, "│ Usage Dashboard … +2 lines (Ctrl+O for all)");
+    assert_eq!(text, "▸ Usage Dashboard +2 lines");
 }
 
 #[test]
@@ -1586,7 +1586,7 @@ fn a_collapsed_tool_with_a_body_hints_at_ctrl_o() {
     assert!(
         item_text_with(&Item::Tool(hidden), false)
             .to_string()
-            .contains(FOLDED_MARK),
+            .contains(FOLD_CLOSED),
         "a collapsed body with nothing to say so is undiscoverable"
     );
 
@@ -1606,8 +1606,28 @@ fn a_collapsed_tool_with_a_body_hints_at_ctrl_o() {
     assert!(
         !item_text_with(&Item::Tool(expanded), false)
             .to_string()
-            .contains(FOLDED_MARK),
+            .contains(FOLD_CLOSED),
         "nothing is hidden once expanded, so the hint has nothing to point at"
+    );
+    assert!(
+        item_text_with(
+            &Item::Tool(ToolView {
+                collapsed: false,
+                ..ToolView {
+                    call: CallId::new("c".into()),
+                    name: "read".into(),
+                    args_summary: "/a".into(),
+                    status: ToolStatus::Done,
+                    body: Some("secret body".into()),
+                    collapsed: true,
+                    result_note: None,
+                }
+            }),
+            false
+        )
+        .to_string()
+        .starts_with(FOLD_OPEN),
+        "an open section says it can be folded again"
     );
 
     let no_body = ToolView {
@@ -1622,7 +1642,7 @@ fn a_collapsed_tool_with_a_body_hints_at_ctrl_o() {
     assert!(
         !item_text_with(&Item::Tool(no_body), false)
             .to_string()
-            .contains(FOLDED_MARK),
+            .contains(FOLD_CLOSED),
         "there is nothing behind a still-running call to point at either"
     );
 }
@@ -1650,8 +1670,9 @@ fn a_timed_out_tool_reads_as_a_failure_not_as_running() {
             result_note: None,
         }
     };
-    let running_style = item_text_with(&Item::Tool(running), false).lines[0].spans[0].style;
-    let timed_out_style = item_text_with(&Item::Tool(timed_out), false).lines[0].spans[0].style;
+    // Past the fold mark that leads every tool row.
+    let running_style = item_text_with(&Item::Tool(running), false).lines[0].spans[1].style;
+    let timed_out_style = item_text_with(&Item::Tool(timed_out), false).lines[0].spans[1].style;
     assert_eq!(running_style.fg, Some(Color::Yellow));
     assert_eq!(
         timed_out_style.fg,
@@ -2050,7 +2071,7 @@ fn a_tool_row_carries_a_word_only_where_its_glyph_is_ambiguous() {
     // `✓ shell cargo test done` said done twice. A refusal keeps its word,
     // since it shares `✗` with a failure and is one the user acted on.
     let done = item_text_with(&tool(ToolStatus::Done, None), false).to_string();
-    assert_eq!(done, "✓ shell cargo test");
+    assert_eq!(done, "  ✓ shell cargo test");
     let denied = item_text_with(&tool(ToolStatus::Denied, None), false).to_string();
     assert!(denied.ends_with("denied"), "{denied}");
 }
@@ -2088,8 +2109,8 @@ fn consecutive_tool_calls_are_one_block_and_text_keeps_its_spacing() {
         [
             "checking",
             "",
-            "✓ shell cargo test",
-            "✓ shell cargo test",
+            "  ✓ shell cargo test",
+            "  ✓ shell cargo test",
             "",
             "done"
         ]
@@ -2138,10 +2159,10 @@ fn a_failed_command_reads_as_one_with_its_code_and_error_line() {
     let lines = item_text_with(&state.transcript[0], false).lines;
     let row = &lines[0];
     assert!(
-        row.to_string().starts_with("✗ shell pytest -q exit 1"),
+        row.to_string().starts_with("▸ ✗ shell pytest -q exit 1"),
         "{row}"
     );
-    assert_eq!(row.spans[0].style, theme::error(), "the failure glyph");
+    assert_eq!(row.spans[1].style, theme::error(), "the failure glyph");
     assert_eq!(lines.len(), 2, "the row, then the line that says why");
     assert_eq!(
         lines[1].to_string(),
@@ -2227,7 +2248,12 @@ fn a_reply_opening_on_blank_lines_keeps_the_one_row_rhythm() {
         .collect();
     assert_eq!(
         rows,
-        ["✓ shell cargo test", "✓ shell cargo test", "", "Fixed it."]
+        [
+            "  ✓ shell cargo test",
+            "  ✓ shell cargo test",
+            "",
+            "Fixed it."
+        ]
     );
 }
 

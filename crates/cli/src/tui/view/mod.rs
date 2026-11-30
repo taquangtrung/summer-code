@@ -80,10 +80,16 @@ pub(crate) const EDIT_TOOL: &str = "edit";
 /// counts on.
 const PROMPT_MARKER: &str = "› ";
 
-/// What ends a tool row whose output is folded away. Quiet, where the old
-/// `(Ctrl+O for details)` on every row was the loudest thing on screen; the
-/// welcome screen names the key once.
-pub(crate) const FOLDED_MARK: &str = " …";
+/// What leads a section's first row when something is folded away behind it.
+/// A click, or Enter on a selected section, opens it.
+pub(crate) const FOLD_CLOSED: &str = "▸ ";
+
+/// What leads a section's first row when it shows everything it holds.
+pub(crate) const FOLD_OPEN: &str = "▾ ";
+
+/// What leads a section's first row when there is nothing to fold, so its
+/// own glyph lines up with the rows that have a triangle.
+const FOLD_NONE: &str = "  ";
 
 /// The rule down the left of a tool's output, tying it to the row above.
 const BODY_GUTTER: &str = "│ ";
@@ -1059,15 +1065,17 @@ pub fn item_text_with(item: &Item, expand: bool) -> Text<'static> {
             collapsed,
             duration,
         } => {
-            if *collapsed && !expand {
-                Text::from(thinking_marker(*duration))
-            } else {
-                Text::from(
+            let folded = *collapsed && !expand;
+            let mut header = thinking_marker(*duration);
+            header.spans.insert(0, fold_mark(true, folded));
+            let mut lines = vec![header];
+            if !folded {
+                lines.extend(
                     text.lines()
-                        .map(|line| Line::from(Span::styled(line.to_string(), theme::muted())))
-                        .collect::<Vec<Line>>(),
-                )
+                        .map(|line| Line::from(Span::styled(line.to_string(), theme::muted()))),
+                );
             }
+            Text::from(lines)
         }
         Item::Tool(view) => tool_text_with(view, expand),
         // One row per line of the message: a span drops its newlines, which
@@ -1091,28 +1099,43 @@ pub fn item_text_with(item: &Item, expand: bool) -> Text<'static> {
 }
 
 /// A system message in the transcript, down the same gutter as a tool's
-/// output. Folded, it shows its first line and how many more there are; the
-/// Ctrl+O pager shows it whole.
+/// output. One of several lines leads with a fold triangle in the gutter's
+/// place; folded, it shows its first line and how many more there are.
 fn notice_text(text: &str, folded: bool) -> Text<'static> {
-    let line = |row: &str| {
+    let line = |lead: Span<'static>, row: &str| {
         Line::from(vec![
-            Span::styled(BODY_GUTTER, theme::marker()),
+            lead,
             Span::styled(row.to_string(), theme::secondary()),
         ])
     };
+    let gutter = || Span::styled(BODY_GUTTER, theme::marker());
     let mut rows = text.lines();
-    if !folded {
-        return Text::from(rows.map(line).collect::<Vec<_>>());
+    let first = rows.next().unwrap_or_default();
+    let rest: Vec<&str> = rows.collect();
+    if rest.is_empty() {
+        return Text::from(line(gutter(), first));
     }
-    let mut first = line(rows.next().unwrap_or_default());
-    let hidden = rows.count();
-    if hidden > 0 {
-        first.push_span(Span::styled(
-            format!("{FOLDED_MARK} +{hidden} lines (Ctrl+O for all)"),
+    let mut header = line(fold_mark(true, folded), first);
+    if folded {
+        header.push_span(Span::styled(
+            format!(" +{} lines", rest.len()),
             theme::muted(),
         ));
+        return Text::from(header);
     }
-    Text::from(first)
+    let mut lines = vec![header];
+    lines.extend(rest.into_iter().map(|row| line(gutter(), row)));
+    Text::from(lines)
+}
+
+/// The triangle that leads a section's first row: closed or open when it has
+/// something to fold, blank when it has not.
+fn fold_mark(foldable: bool, folded: bool) -> Span<'static> {
+    match (foldable, folded) {
+        (false, _) => Span::raw(FOLD_NONE),
+        (true, true) => Span::styled(FOLD_CLOSED, theme::marker()),
+        (true, false) => Span::styled(FOLD_OPEN, theme::marker()),
+    }
 }
 
 /// The dim line that closes a turn, e.g. `done in 34s · ↑101.8k ↓1.8k · 1 edit
@@ -1253,18 +1276,15 @@ fn tool_text_with(view: &ToolView, expand: bool) -> Text<'static> {
                 first_line(body)
             }
         });
-    // The fold mark promises more behind the row, so it is drawn only when
+    // The triangle promises more behind the row, so it is drawn only when
     // there is: an empty result, or one whose only line is already the
     // reason shown below, has nothing to expand.
     let shown = usize::from(reason.is_some());
-    if folded
-        && view
-            .body
-            .as_deref()
-            .is_some_and(|body| meaningful_lines(body).nth(shown).is_some())
-    {
-        header.push(Span::styled(FOLDED_MARK, theme::muted()));
-    }
+    let foldable = view
+        .body
+        .as_deref()
+        .is_some_and(|body| meaningful_lines(body).nth(shown).is_some());
+    header.insert(0, fold_mark(foldable, folded));
     let mut lines = vec![Line::from(header)];
     if let Some(reason) = reason {
         lines.push(Line::from(vec![
