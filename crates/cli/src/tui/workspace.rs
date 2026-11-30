@@ -147,21 +147,21 @@ pub(super) fn show_usage_dashboard(state: &mut TuiState) {
 mod tests {
     use journal::Usage;
 
+    use crate::tui::state::Item;
     use crate::tui::testing::state_with;
 
     #[test]
     fn show_usage_dashboard_notifies_statistics() {
         let mut state = state_with(150, &[Usage::new(100, 200, 1_000, 2_000)]);
         super::show_usage_dashboard(&mut state);
-        assert!(state.pending_messages[0].text.contains("Usage Dashboard"));
-        assert!(state.pending_messages[0].text.contains("Input Tokens: 100"));
-        assert!(
-            state.pending_messages[0]
-                .text
-                .contains("Output Tokens: 200")
-        );
-        assert!(state.pending_messages[0].text.contains("Cache Read: 1000"));
-        assert!(state.pending_messages[0].text.contains("Cache Write: 2000"));
-        assert!(state.pending_messages[0].text.contains("Total Tokens: 150"));
+        let Some(Item::Notice { text, .. }) = state.transcript.last() else {
+            panic!("a notice: {:?}", state.transcript);
+        };
+        assert!(text.contains("Usage Dashboard"));
+        assert!(text.contains("Input Tokens: 100"));
+        assert!(text.contains("Output Tokens: 200"));
+        assert!(text.contains("Cache Read: 1000"));
+        assert!(text.contains("Cache Write: 2000"));
+        assert!(text.contains("Total Tokens: 150"));
     }
 }

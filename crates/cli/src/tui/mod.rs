@@ -392,7 +392,6 @@ async fn drive(cx: &mut DriverCx<'_>) -> Result<(), Box<dyn Error>> {
             run = finished_shell(&mut shell_job) => Wake::Shell(run),
             line = statusline_output(cx.line_rx) => Wake::Line(line),
             event = cx.events.next() => Wake::Event(event),
-            _ = expire_after(cx.state.banner_expiry()) => Wake::ExpireBanner,
             _ = expire_after(cx.state.auto_accepted_expiry()) => Wake::ExpireAuto,
         };
         match woke {
@@ -402,7 +401,6 @@ async fn drive(cx: &mut DriverCx<'_>) -> Result<(), Box<dyn Error>> {
                 }
             }
             Wake::Line(line) => cx.state.statusline.set_output(line),
-            Wake::ExpireBanner => cx.state.expire_banner(),
             Wake::ExpireAuto => cx.state.clear_auto_accepted(),
             Wake::Event(None) => break,
             Wake::Event(Some(Err(error))) => return Err(error.into()),
@@ -422,17 +420,6 @@ async fn drive(cx: &mut DriverCx<'_>) -> Result<(), Box<dyn Error>> {
                 if let Event::Key(key) = event
                     && key.kind == KeyEventKind::Press
                 {
-                    // Starting a fresh command clears whatever notification
-                    // is still showing: a new command's own result replaces
-                    // it, and advice left over from a moment ago (or a
-                    // finished login's messages) has no bearing on what is
-                    // about to be typed. A held error banner is the
-                    // exception -- it leaves by Esc, not by the user merely
-                    // starting to type something else.
-                    if starts_a_fresh_command(&key, cx.input.buffer()) && !cx.state.banner_sticky()
-                    {
-                        cx.state.clear_banner();
-                    }
                     // An open API-key entry owns every key, the same
                     // interception pattern a picker or permission prompt
                     // uses: characters build the masked buffer, Enter
@@ -1069,11 +1056,9 @@ async fn statusline_output(rx: &mut UnboundedReceiver<String>) -> String {
 }
 
 /// Resolve when an auto-clear timer should fire: after `remaining` if set, or
-/// never when there is nothing to expire. Shared by the banner's and the
-/// acceptance note's timeouts; recomputed every loop iteration from
-/// [`TuiState::banner_expiry`] / [`TuiState::auto_accepted_expiry`], so a new
-/// `notify`, a fresh note, or a turn starting before the deadline recomputes it
-/// rather than honoring a stale timer.
+/// never when there is nothing to expire. Recomputed every loop iteration
+/// from [`TuiState::auto_accepted_expiry`], so a fresh note before the
+/// deadline recomputes it rather than honoring a stale timer.
 async fn expire_after(remaining: Option<Duration>) {
     match remaining {
         Some(time) => tokio::time::sleep(time).await,
@@ -1220,9 +1205,9 @@ fn tool_view_mut<'a>(state: &'a mut TuiState, call: &CallId) -> Option<&'a mut T
 }
 
 /// What woke the idle loop: a statusline output line, a terminal event, or
-/// one of the two auto-clear timers (the banner's, which runs idle, and the
-/// acceptance note's, which also runs mid-turn -- but the idle loop still owns
-/// a note left over from a turn that ended inside its timeout). Handling it
+/// the acceptance note's auto-clear timer (which also runs mid-turn, but the
+/// idle loop still owns a note left over from a turn that ended inside its
+/// timeout). Handling it
 /// outside `select!` lets the branch futures (which borrow their sources) drop
 /// before `run_turn` borrows them anew.
 enum Wake {
@@ -1230,7 +1215,6 @@ enum Wake {
     /// A `!` command finished, or its task failed.
     Shell(Result<ShellRun, tokio::task::JoinError>),
     Line(String),
-    ExpireBanner,
     ExpireAuto,
 }
 
@@ -1468,16 +1452,6 @@ fn compose_in_external_editor(cx: &mut DriverCx<'_>) {
 
 fn is_ctrl_o(key: &ratatui::crossterm::event::KeyEvent) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('o'))
-}
-
-/// Whether `key` is the very first character of a fresh `/` or `?` command against
-/// `buffer`'s state just before it -- the moment a stale notification should
-/// clear rather than sit underneath whatever gets typed next. A `/` or `?` typed
-/// mid-message (a path, a URL, a question) does not count: only a bare leading one does.
-/// A held error banner is not cleared here -- see the call site.
-fn starts_a_fresh_command(key: &ratatui::crossterm::event::KeyEvent, buffer: &str) -> bool {
-    (matches!(key.code, KeyCode::Char('/')) || matches!(key.code, KeyCode::Char('?')))
-        && buffer.is_empty()
 }
 
 /// Whether `key` is a bare Esc. Only consulted after the editor returned

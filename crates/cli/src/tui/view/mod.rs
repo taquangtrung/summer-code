@@ -44,10 +44,9 @@ const ACTIVE_SESSION_PREVIEW_LIMIT: usize = 40;
 /// window ending at the cursor.
 const MAX_INPUT_ROWS: u16 = 10;
 
-/// The tallest the floating message banner grows before it clips. Generous
-/// enough for a typical `/policy` or `/status` dump; past this the oldest
-/// visible lines scroll out of the banner, though they stay in
-/// `pending_messages` until `/clear`.
+/// The tallest the floating error banner grows before it clips; past this the
+/// oldest lines scroll out of the banner, though they stay in
+/// `pending_messages` until `/clear` or Esc.
 const MAX_MESSAGE_ROWS: u16 = 15;
 
 /// The most diff lines a permission prompt draws under its question. The
@@ -978,8 +977,34 @@ pub fn item_text_with(item: &Item, expand: bool) -> Text<'static> {
                 .map(|line| Line::from(Span::styled(line.to_string(), theme::error())))
                 .collect::<Vec<_>>(),
         ),
+        Item::Notice { text, collapsed } => notice_text(text, *collapsed && !expand),
         Item::TurnSummary(summary) => Text::from(turn_summary_line(summary)),
     }
+}
+
+/// A system message in the transcript, down the same gutter as a tool's
+/// output. Folded, it shows its first line and how many more there are; the
+/// Ctrl+O pager shows it whole.
+fn notice_text(text: &str, folded: bool) -> Text<'static> {
+    let line = |row: &str| {
+        Line::from(vec![
+            Span::styled(BODY_GUTTER, theme::muted()),
+            Span::styled(row.to_string(), theme::secondary()),
+        ])
+    };
+    let mut rows = text.lines();
+    if !folded {
+        return Text::from(rows.map(line).collect::<Vec<_>>());
+    }
+    let mut first = line(rows.next().unwrap_or_default());
+    let hidden = rows.count();
+    if hidden > 0 {
+        first.push_span(Span::styled(
+            format!("{FOLDED_MARK} +{hidden} lines (Ctrl+O for all)"),
+            theme::muted(),
+        ));
+    }
+    Text::from(first)
 }
 
 /// The dim line that closes a turn, e.g. `done in 34s · ↑101.8k ↓1.8k · 1 edit
@@ -1786,23 +1811,17 @@ fn render_auto_accepted(state: &TuiState, area: Rect, input_area: Rect, frame: &
     true
 }
 
-/// Render the latest system message floating just above the input box, the
-/// same technique [`render_completion_popup`] uses: it overlays the bottom of
-/// the transcript rather than the input box itself, so the editable prompt
-/// underneath is never displaced or hidden. Every command result, login-flow
-/// update, and inline error passes through
-/// [`crate::tui::state::TuiState::notify`] to get here, so nothing lands only
-/// in the transcript where a busy screen could bury it before it is read. All
-/// of them stay -- a message never overwrites the one before it, since two
-/// shown back to back (the device flow's code, immediately followed by its
-/// browser prompt) must both stay readable -- until `/clear` empties the
-/// list, or Esc dismisses a banner an error is holding. A `Notice`'s own
-/// `sticky` flag colors it apart from a plain one (see
-/// [`crate::tui::state::TuiState::notify_error`]); only the most recent lines
-/// that fit are drawn, with a count of how many are not past that. `reserved`
-/// rows directly above the input box are already taken (the acceptance
-/// line's, when one is showing); the banner floats above those rather than
-/// over them.
+/// Render the held errors floating just above the input box, the same
+/// technique [`render_completion_popup`] uses: it overlays the bottom of the
+/// transcript rather than the input box itself, so the editable prompt
+/// underneath is never displaced or hidden. Only
+/// [`crate::tui::state::TuiState::notify_error`] posts here; every other
+/// system message is an [`Item::Notice`] in the transcript. An error stays
+/// until `/clear` or Esc, since one raised mid-turn would otherwise scroll out
+/// of sight before it was read. Only the most recent lines that fit are drawn,
+/// with a count of how many are not past that. `reserved` rows directly above
+/// the input box are already taken (the acceptance line's, when one is
+/// showing); the banner floats above those rather than over them.
 fn render_pending_message(
     state: &TuiState,
     area: Rect,
@@ -1819,24 +1838,14 @@ fn render_pending_message(
         return;
     }
     let available = baseline - area.y;
-    let held = state.banner_sticky();
-    let mut all_lines: Vec<(bool, &str)> = state
-        .pending_messages
-        .iter()
-        .flat_map(|notice| {
-            let sticky = notice.sticky;
-            notice.text.lines().map(move |line| (sticky, line))
-        })
-        .collect();
-    // A held banner says how it leaves, since no timeout will do it for the
-    // user: without the hint, "it never goes away" reads as a bug rather
-    // than a choice. It also says how long it has been waiting, so a notice
-    // that has sat unread for ten minutes does not look identical to one
-    // that just arrived.
+    // The banner says how it leaves, since no timeout will do it for the
+    // user: without the hint, "it never goes away" reads as a bug rather than
+    // a choice. It also says how long it has been waiting, so an error that
+    // has sat unread for ten minutes does not look identical to one that just
+    // arrived.
     let held_hint = state
         .pending_messages
         .iter()
-        .filter(|notice| notice.sticky)
         .map(|notice| notice.at.elapsed())
         .max()
         .map(crate::tui::state::format_duration_compact)
@@ -1845,17 +1854,22 @@ fn render_pending_message(
             || "(Esc to dismiss)".to_string(),
             |age| format!("(Esc to dismiss · held {age})"),
         );
-    if held {
-        all_lines.push((false, held_hint.as_str()));
-    }
+    let error_style = theme::error().add_modifier(Modifier::BOLD);
+    let mut all_lines: Vec<Line> = state
+        .pending_messages
+        .iter()
+        .flat_map(|notice| notice.text.lines())
+        .map(|line| Line::from(Span::styled(line.to_string(), error_style)))
+        .collect();
+    // The hint is chrome, not message content, so it renders dim.
+    all_lines.push(Line::from(Span::styled(held_hint, theme::muted())));
     let capacity = available.min(MAX_MESSAGE_ROWS);
-    if capacity == 0 {
-        return;
-    }
     // A row given to "N more" is a row taken from content, so only spend it
     // when there is truly something hidden and a second row to show past it.
     let show_hidden_count = all_lines.len() as u16 > capacity && capacity > 1;
-    let content_rows = capacity - u16::from(show_hidden_count);
+    // As tall as its lines, not its capacity: a full-capacity box blanked up
+    // to fifteen rows of the conversation behind a one-line error.
+    let content_rows = (capacity - u16::from(show_hidden_count)).min(all_lines.len() as u16);
     let visible_from = all_lines.len().saturating_sub(content_rows as usize);
     let height = content_rows + u16::from(show_hidden_count);
     let message_area = Rect {
@@ -1864,38 +1878,14 @@ fn render_pending_message(
         width: area.width,
         height,
     };
-    let error_style = theme::error().add_modifier(Modifier::BOLD);
-    let info_style = theme::warn().add_modifier(Modifier::BOLD);
-    let chrome_style = theme::muted();
     let mut lines: Vec<Line> = Vec::new();
     if show_hidden_count {
         lines.push(Line::from(Span::styled(
             format!("▲ {visible_from} more"),
-            chrome_style,
+            theme::muted(),
         )));
     }
-    // `saturating_sub`, not `- 1`: a notice whose text is empty contributes no
-    // line to `all_lines`, and no `held` hint is pushed unless a notice
-    // already made it non-empty, but nothing else here guarantees that.
-    let last_index = all_lines.len().saturating_sub(1);
-    lines.extend(
-        all_lines[visible_from..]
-            .iter()
-            .enumerate()
-            .map(|(index, (sticky, line))| {
-                // The hint is chrome, not message content, so it renders dim
-                // rather than in either notice color.
-                let is_hint = held && visible_from + index == last_index;
-                let style = if is_hint {
-                    chrome_style
-                } else if *sticky {
-                    error_style
-                } else {
-                    info_style
-                };
-                Line::from(Span::styled((*line).to_string(), style))
-            }),
-    );
+    lines.extend(all_lines.drain(visible_from..));
     frame.render_widget(Text::from(lines), message_area);
 }
 

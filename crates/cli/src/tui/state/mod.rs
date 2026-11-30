@@ -23,15 +23,14 @@ use crate::tui::view::EDIT_TOOL;
 // Constants
 // ========================================================================
 
-/// How long a notified message stays above the prompt before auto-clearing,
-/// counted from the last [`TuiState::notify`] and paused while a turn or login
-/// flow runs. Long enough to read a typical result, short enough that a stale
-/// notice does not sit over the prompt forever.
-const BANNER_TIMEOUT: Duration = Duration::from_secs(5);
+/// Lines past which a notice opens folded to its first line. `/help` and the
+/// usage dashboard run to dozens of rows that would push the conversation off
+/// screen; a one-line command result shows whole.
+const NOTICE_FOLD_LINES: usize = 6;
 
 /// How long the auto-mode acceptance note stays above the prompt, counted from
-/// the newest acceptance. Deliberately much shorter than the banner's timeout,
-/// and *not* paused while a turn runs: acceptances arrive continuously through
+/// the newest acceptance. Deliberately short, and *not* paused while a turn
+/// runs: acceptances arrive continuously through
 /// an auto-mode turn, so a longer stay would only trade the banner's stack of
 /// `Auto-accepted:` lines for a permanent one. The note's whole job is to
 /// explain the permission prompt that did not appear; the transcript already
@@ -140,19 +139,11 @@ pub struct TuiState {
     /// `pending_prompt` is: picking a provider or model is not a `UiEvent`
     /// either.
     pub pending_picker: Option<PickerDisplay>,
-    /// System messages (command output, login-flow updates, errors), shown in
-    /// a banner above the prompt. Appended to by [`TuiState::notify`], never
-    /// overwritten -- two messages shown back to back (the device flow's
-    /// code, immediately followed by its browser prompt) must both stay
-    /// readable, not have the second erase the first before either renders.
-    /// UI chrome, not conversation content, so it never lands in
-    /// `transcript`. Each notice auto-clears [`BANNER_TIMEOUT`] after it was
-    /// posted, independently of the others, once any ongoing turn or login
-    /// finishes -- unless it is sticky ([`TuiState::notify_error`]), which no
-    /// timeout clears: only Esc or `/clear` does, because an error the user
-    /// has not finished reading is the one message that must not vanish
-    /// underneath them. A sticky notice sitting beside plain ones no longer
-    /// holds the plain ones past their own time; see [`TuiState::expire_banner`].
+    /// Errors held in a banner above the prompt ([`TuiState::notify_error`]).
+    /// Only Esc or `/clear` dismisses them: an error raised mid-turn would
+    /// scroll out of sight in the transcript before it was read, and it is the
+    /// one message that must not. Every other system message is an
+    /// [`Item::Notice`] in the transcript instead.
     pub pending_messages: Vec<Notice>,
     /// The most recent command auto mode answered for, shown as one transient
     /// line above the prompt ([`Self::auto_accepted_line`]). The newest
@@ -230,16 +221,12 @@ pub struct Detail {
     pub pending_g: bool,
 }
 
-/// One banner line: its text, whether it is the kind of message that must
-/// not vanish on a timer, and when it was posted. [`TuiState::notify`] posts
-/// a plain one; only [`TuiState::notify_error`] posts a sticky one. Each
-/// notice's clock is its own -- a sticky notice sitting beside a plain one
-/// does not hold the plain one past its own [`BANNER_TIMEOUT`]; see
-/// [`TuiState::expire_banner`].
+/// One held error in the banner above the prompt: its text and when it was
+/// posted, so the banner can say how long it has waited. Only
+/// [`TuiState::notify_error`] posts one.
 #[derive(Debug, Clone)]
 pub struct Notice {
     pub text: String,
-    pub sticky: bool,
     pub at: Instant,
 }
 
@@ -340,6 +327,9 @@ pub enum Item {
     Tool(ToolView),
     /// A turn-level failure (a `Failed` event), rendered inline.
     Error(String),
+    /// A system message: a command's result or a login-flow update, from
+    /// [`TuiState::notify`]. A long one opens folded to its first line.
+    Notice { text: String, collapsed: bool },
     /// What a finished turn took, closing it in the transcript.
     TurnSummary(TurnSummary),
 }
@@ -642,53 +632,35 @@ impl TuiState {
         }
     }
 
-    /// Show `text` as a system message in the banner above the prompt. The
-    /// single entry point every command result, login update, and inline
-    /// error goes through -- this is UI chrome, not part of the
-    /// conversation, so it never joins `transcript`.
+    /// Show `text` as a system message in the transcript, where the command
+    /// that produced it was typed. A message identical to the notice right above
+    /// it is not added again: four `!` commands in a row left four copies of the
+    /// same advice, which read as four different messages.
     ///
-    /// Also restarts every other plain notice's own countdown, so a fresh
-    /// notice keeps an older plain one company for the full
-    /// [`BANNER_TIMEOUT`] rather than letting the older one's timer expire
-    /// mid-read. A sticky notice is untouched by this either way: it has no
-    /// countdown to restart.
+    /// Posted mid-turn, it lands after the item streaming at that moment;
+    /// [`stream_tail`] looks past it, so the stream keeps growing in place
+    /// rather than splitting around the notice.
     pub fn notify(&mut self, text: impl Into<String>) {
-        self.post(text.into(), false);
-    }
-
-    /// Show an error in the banner and **hold it**: unlike a plain notice, it
-    /// does not auto-clear on any timeout -- only Esc in the driver, or
-    /// `/clear`, dismisses it. A five-second timeout is right for a command
-    /// result and wrong for "could not store credential", which is read
-    /// twice, acted on, and only then allowed to leave. Marked sticky so the
-    /// view can render it apart from a plain [`Self::notify`] line, which
-    /// otherwise looked identical down to the color, and so
-    /// [`Self::expire_banner`] knows to leave it in place.
-    pub fn notify_error(&mut self, text: impl Into<String>) {
-        self.post(text.into(), true);
-    }
-
-    /// Add a notice, replacing an identical one already showing rather than
-    /// stacking a copy: four `!` commands in a row left four copies of the
-    /// same advice above the prompt, which read as four different messages.
-    fn post(&mut self, text: String, sticky: bool) {
-        let at = Instant::now();
-        let text = capitalize_first(&text);
-        self.pending_messages
-            .retain(|notice| notice.text != text || notice.sticky != sticky);
-        self.touch_plain_notices(at);
-        self.pending_messages.push(Notice { text, sticky, at });
-    }
-
-    /// Restart every plain notice's countdown from `at`, e.g. because a fresh
-    /// notice just arrived to keep them company. A sticky notice has no
-    /// countdown, so it is left alone.
-    fn touch_plain_notices(&mut self, at: Instant) {
-        for notice in &mut self.pending_messages {
-            if !notice.sticky {
-                notice.at = at;
-            }
+        let text = capitalize_first(&text.into());
+        if matches!(self.transcript.last(), Some(Item::Notice { text: last, .. }) if *last == text)
+        {
+            return;
         }
+        let collapsed = text.lines().count() > NOTICE_FOLD_LINES;
+        self.transcript.push(Item::Notice { text, collapsed });
+    }
+
+    /// Show an error in the banner above the prompt and **hold it**: only Esc
+    /// in the driver, or `/clear`, dismisses it. "Could not store credential"
+    /// is read twice, acted on, and only then allowed to leave. An identical
+    /// error already held is replaced rather than stacked.
+    pub fn notify_error(&mut self, text: impl Into<String>) {
+        let text = capitalize_first(&text.into());
+        self.pending_messages.retain(|notice| notice.text != text);
+        self.pending_messages.push(Notice {
+            text,
+            at: Instant::now(),
+        });
     }
 
     /// Whether the banner is currently held by an error: at least one notice
@@ -696,52 +668,11 @@ impl TuiState {
     /// routes an otherwise-unclaimed Esc to [`Self::clear_banner`] while this
     /// is true.
     pub fn banner_sticky(&self) -> bool {
-        self.pending_messages.iter().any(|notice| notice.sticky)
+        !self.pending_messages.is_empty()
     }
 
-    /// How long until the soonest plain notice auto-clears, for the driver's
-    /// expire wake ([`Self::expire_banner`]); `None` when there is nothing to
-    /// time: every remaining notice is sticky, the banner is empty, or an
-    /// ongoing turn or login is holding every countdown.
-    ///
-    /// The hold is the whole point of "after a timeout *if the ongoing command
-    /// is completed*": a device-flow code or a post-turn violation report must
-    /// not vanish while the user is still mid-flow. [`Duration::ZERO`] means
-    /// a notice's timeout already elapsed (e.g. during a long turn) -- expire
-    /// it on the next idle tick. A sticky notice never contributes a
-    /// deadline: it leaves only by Esc or `/clear`.
-    pub fn banner_expiry(&self) -> Option<Duration> {
-        if self.ongoing() {
-            return None;
-        }
-        self.pending_messages
-            .iter()
-            .filter(|notice| !notice.sticky)
-            .map(|notice| BANNER_TIMEOUT.saturating_sub(notice.at.elapsed()))
-            .min()
-    }
-
-    /// Whether a turn is streaming or a login flow is running -- the states
-    /// whose own event loop pauses the banner's countdown.
-    fn ongoing(&self) -> bool {
-        self.streaming || self.pending_login.is_some()
-    }
-
-    /// Drop every plain notice whose own [`BANNER_TIMEOUT`] has elapsed,
-    /// leaving any sticky one in place. The driver's timer wake calls this,
-    /// never [`Self::clear_banner`]: an elapsed timeout is not the same
-    /// gesture as Esc or `/clear`, which drop everything regardless of age or
-    /// stickiness.
-    pub fn expire_banner(&mut self) {
-        self.pending_messages
-            .retain(|notice| notice.sticky || notice.at.elapsed() < BANNER_TIMEOUT);
-    }
-
-    /// Drop every pending message unconditionally, sticky or not. The
-    /// explicit-dismissal path: `/clear`, Esc on a held banner, and starting
-    /// a fresh command all mean "get rid of all of this now," which is a
-    /// different gesture from a notice quietly timing out
-    /// ([`Self::expire_banner`]).
+    /// Drop every held error: `/clear`, Esc on the banner, or a picker
+    /// choice that settles what the error was about.
     pub fn clear_banner(&mut self) {
         self.pending_messages.clear();
     }
@@ -769,7 +700,7 @@ impl TuiState {
     /// How long until the acceptance note leaves, for the driver's expire
     /// wake; `None` when there is nothing to expire. [`Duration::ZERO`] means
     /// the timeout already elapsed -- clear on the next tick. Unlike
-    /// [`Self::banner_expiry`] this runs *during* a turn: the note is a
+    /// a held error, this runs *during* a turn: the note is a
     /// per-acceptance fact, not a banner the turn holds.
     pub fn auto_accepted_expiry(&self) -> Option<Duration> {
         let note = self.auto_accepted.as_ref()?;
@@ -884,7 +815,7 @@ pub fn reduce(state: &mut TuiState, event: UiEvent) {
             state.turn_downloaded_tokens = (state.streaming_output_chars as u64)
                 .div_ceil(4)
                 .max(state.turn_downloaded_tokens);
-            match state.transcript.last_mut() {
+            match stream_tail(state) {
                 Some(Item::Assistant(buf)) => buf.push_str(&text),
                 _ => state.transcript.push(Item::Assistant(text)),
             }
@@ -894,7 +825,7 @@ pub fn reduce(state: &mut TuiState, event: UiEvent) {
             state.turn_downloaded_tokens = (state.streaming_output_chars as u64)
                 .div_ceil(4)
                 .max(state.turn_downloaded_tokens);
-            match state.transcript.last_mut() {
+            match stream_tail(state) {
                 Some(Item::Thinking { text: buf, .. }) => buf.push_str(&text),
                 _ => {
                     state.thinking_started_at = Some(Instant::now());
@@ -914,11 +845,13 @@ pub fn reduce(state: &mut TuiState, event: UiEvent) {
         UiEvent::TurnReset {} => {
             state.streaming_output_chars = 0;
             state.turn_downloaded_tokens = 0;
-            while matches!(
-                state.transcript.last(),
-                Some(Item::Assistant(_)) | Some(Item::Thinking { .. })
-            ) {
-                state.transcript.pop();
+            while let Some(index) = stream_tail_index(state)
+                && matches!(
+                    state.transcript[index],
+                    Item::Assistant(_) | Item::Thinking { .. }
+                )
+            {
+                state.transcript.remove(index);
             }
         }
         UiEvent::ToolStarted { call, name, args } => {
@@ -989,9 +922,23 @@ fn close_thinking(state: &mut TuiState) {
     let Some(started) = state.thinking_started_at.take() else {
         return;
     };
-    if let Some(Item::Thinking { duration, .. }) = state.transcript.last_mut() {
+    if let Some(Item::Thinking { duration, .. }) = stream_tail(state) {
         *duration = Some(started.elapsed());
     }
+}
+
+/// The newest item that is not a notice: where a stream that a notice
+/// interrupted carries on.
+fn stream_tail(state: &mut TuiState) -> Option<&mut Item> {
+    stream_tail_index(state).map(|index| &mut state.transcript[index])
+}
+
+/// The index of [`stream_tail`]'s item.
+fn stream_tail_index(state: &TuiState) -> Option<usize> {
+    state
+        .transcript
+        .iter()
+        .rposition(|item| !matches!(item, Item::Notice { .. }))
 }
 
 /// The line that closes the turn now ending: its time, its tokens, and the

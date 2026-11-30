@@ -946,10 +946,9 @@ fn a_pending_message_floats_above_the_input_box_without_hiding_the_prompt() {
 }
 
 #[test]
-fn a_notify_error_line_renders_red_and_a_plain_notify_line_renders_yellow() {
-    // Before Notice tracked severity, an error and a routine result were
-    // the same yellow bold line -- readable apart only by waiting to see
-    // which one auto-cleared.
+fn a_notice_reads_as_chat_and_an_error_as_a_red_banner() {
+    // A routine result sits in the transcript down the tool-output gutter;
+    // an error is the one message held above the prompt, in red.
     let mut state = crate::tui::state::TuiState::new(status());
     state.notify("routine update");
     state.notify_error("something broke");
@@ -970,31 +969,44 @@ fn a_notify_error_line_renders_red_and_a_plain_notify_line_renders_yellow() {
         .collect();
     let info_row = rows
         .iter()
-        .position(|row| row.contains("Routine update"))
-        .expect("the plain notice is visible");
+        .position(|row| row.starts_with("│ Routine update"))
+        .expect("the notice is in the transcript, in the gutter");
     let error_row = rows
         .iter()
         .position(|row| row.contains("Something broke"))
-        .expect("the error notice is visible");
+        .expect("the error is visible");
 
-    let fg_at = |row: usize| buf.content()[row * width].fg;
+    let fg_at = |row: usize, col: usize| buf.content()[row * width + col].fg;
     assert_eq!(
-        fg_at(info_row),
-        Color::Yellow,
-        "a plain notice stays yellow"
+        fg_at(info_row, 2),
+        Color::Gray,
+        "a notice is secondary text"
     );
     assert_eq!(
-        fg_at(error_row),
+        fg_at(error_row, 0),
         Color::Red,
-        "an error notice must not read like ordinary chrome"
+        "an error must not read like ordinary chrome"
     );
+}
+
+#[test]
+fn a_folded_notice_shows_its_first_line_and_how_many_more() {
+    let text = item_text_with(
+        &Item::Notice {
+            text: "Usage Dashboard\nInput Tokens: 100\nOutput Tokens: 200".into(),
+            collapsed: true,
+        },
+        false,
+    )
+    .to_string();
+    assert_eq!(text, "│ Usage Dashboard … +2 lines (Ctrl+O for all)");
 }
 
 #[test]
 fn an_overflowing_banner_says_how_many_lines_are_hidden() {
     let mut state = crate::tui::state::TuiState::new(status());
     for i in 0..8 {
-        state.notify(format!("line {i}"));
+        state.notify_error(format!("line {i}"));
     }
     let input = InputEditor::new();
 

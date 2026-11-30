@@ -1,9 +1,20 @@
 use super::*;
 use journal::{CallId, Outcome};
 
-/// The banner's text, in order, for a test that does not care about
-/// [`Notice::sticky`].
+/// The transcript's notices, in order.
 fn notice_texts(state: &TuiState) -> Vec<&str> {
+    state
+        .transcript
+        .iter()
+        .filter_map(|item| match item {
+            Item::Notice { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The banner's held errors, in order.
+fn error_texts(state: &TuiState) -> Vec<&str> {
     state
         .pending_messages
         .iter()
@@ -279,48 +290,39 @@ fn rebuild_transcript_closes_a_call_the_journal_left_open() {
 }
 
 #[test]
-fn notify_appends_to_pending_messages_and_never_touches_the_transcript() {
-    // The bug this pins: a command result leaking into `transcript` would
-    // put UI chrome back in the conversation record it was moved out of.
+fn notify_puts_the_message_in_the_transcript_not_the_banner() {
     let mut state = TuiState::new(status());
     state.notify("stored a credential for Anthropic");
     assert_eq!(notice_texts(&state), ["Stored a credential for Anthropic"]);
-    assert!(state.transcript.is_empty());
+    assert!(
+        state.pending_messages.is_empty(),
+        "the banner is for errors"
+    );
 }
 
 #[test]
 fn notify_capitalizes_the_first_word_of_new_notifications() {
     let mut state = TuiState::new(status());
     state.notify("resumed session");
-    state.notify_error("failed to connect");
     state.notify("  leading whitespace preserved");
     state.notify("Already capitalized");
+    state.notify_error("failed to connect");
     assert_eq!(
         notice_texts(&state),
         [
             "Resumed session",
-            "Failed to connect",
             "  Leading whitespace preserved",
             "Already capitalized",
         ]
     );
-    assert_eq!(
-        state
-            .pending_messages
-            .iter()
-            .map(|n| n.sticky)
-            .collect::<Vec<_>>(),
-        [false, true, false, false],
-        "only the notify_error line is sticky"
-    );
+    assert_eq!(error_texts(&state), ["Failed to connect"]);
 }
 
 #[test]
 fn a_second_notify_does_not_erase_the_first() {
-    // The exact regression the review named: the device flow's device
-    // code, immediately followed by its "open in browser?" prompt with no
-    // redraw between them, must not lose the code to the second message
-    // overwriting the first.
+    // The device flow's code, immediately followed by its "open in
+    // browser?" prompt with no redraw between them, must not lose the code
+    // to the second message.
     let mut state = TuiState::new(status());
     state.notify("go to https://github.com/login/device and enter code ABCD-1234");
     state.notify("open that URL in your browser now? [Y/n]");
@@ -334,147 +336,107 @@ fn a_second_notify_does_not_erase_the_first() {
 }
 
 #[test]
-fn banner_expiry_is_none_without_any_messages() {
-    let state = TuiState::new(status());
-    assert_eq!(state.banner_expiry(), None);
-}
-
-#[test]
-fn a_repeated_notice_replaces_its_copy_instead_of_stacking() {
+fn a_notice_repeated_back_to_back_is_shown_once() {
+    // Four `!` commands in a row left four copies of the same advice. A
+    // repeat with something else between them is a new event and shows.
     let mut state = TuiState::new(status());
-    state.notify("the output goes to the agent with your next message");
+    let advice = "the output goes to the agent with your next message";
+    state.notify(advice);
+    state.notify(advice);
     state.notify("queued (1)");
-    state.notify("the output goes to the agent with your next message");
-    let texts: Vec<&str> = state
-        .pending_messages
-        .iter()
-        .map(|notice| notice.text.as_str())
-        .collect();
+    state.notify(advice);
     assert_eq!(
-        texts,
+        notice_texts(&state),
         [
+            "The output goes to the agent with your next message",
             "Queued (1)",
-            "The output goes to the agent with your next message"
-        ],
-        "one copy, moved to the newest"
+            "The output goes to the agent with your next message",
+        ]
     );
 }
 
 #[test]
-fn notify_starts_the_banner_countdown() {
+fn a_long_notice_opens_folded_and_a_short_one_whole() {
     let mut state = TuiState::new(status());
-    state.notify("hi");
-    // Idle with a fresh message: a countdown is pending and not yet spent.
-    let remaining = state.banner_expiry().expect("countdown pending");
+    state.notify("one line");
+    state.notify(
+        (1..=NOTICE_FOLD_LINES + 1)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let folds: Vec<bool> = state
+        .transcript
+        .iter()
+        .filter_map(|item| match item {
+            Item::Notice { collapsed, .. } => Some(*collapsed),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(folds, [false, true]);
+}
+
+#[test]
+fn a_notice_posted_mid_stream_does_not_split_the_reply() {
+    // A reply broken into two assistant items around the notice would
+    // render as two messages and lose markdown that spans the break.
+    let mut state = TuiState::new(status());
+    reduce(&mut state, UiEvent::TextDelta { text: "so ".into() });
+    state.notify("switched to auto mode");
+    reduce(&mut state, UiEvent::TextDelta { text: "far".into() });
     assert!(
-        remaining <= BANNER_TIMEOUT && remaining > Duration::ZERO,
-        "remaining is within the timeout: {remaining:?}"
+        matches!(
+            state.transcript.as_slice(),
+            [Item::Assistant(text), Item::Notice { .. }] if text == "so far"
+        ),
+        "{:?}",
+        state.transcript
     );
 }
 
 #[test]
-fn banner_expiry_is_held_while_a_turn_streams() {
+fn a_turn_reset_keeps_a_notice_posted_mid_stream() {
     let mut state = TuiState::new(status());
-    state.notify("hi");
-    state.streaming = true;
-    assert_eq!(state.banner_expiry(), None, "held while a turn runs");
+    reduce(
+        &mut state,
+        UiEvent::TextDelta {
+            text: "dead attempt".into(),
+        },
+    );
+    state.notify("switched to auto mode");
+    reduce(&mut state, UiEvent::TurnReset {});
+    assert!(
+        matches!(state.transcript.as_slice(), [Item::Notice { .. }]),
+        "{:?}",
+        state.transcript
+    );
 }
 
 #[test]
-fn banner_expiry_is_held_during_a_login_flow() {
-    let mut state = TuiState::new(status());
-    state.notify("enter the device code");
-    state.pending_login = Some("waiting for GitHub…".into());
-    assert_eq!(state.banner_expiry(), None, "held while login runs");
-}
-
-#[test]
-fn banner_expiry_is_zero_once_the_timeout_has_elapsed() {
-    // Back-date the notice past the timeout, the way a long turn would.
-    let mut state = TuiState::new(status());
-    state.notify("hi");
-    state.pending_messages[0].at = Instant::now()
-        .checked_sub(BANNER_TIMEOUT + Duration::from_secs(1))
-        .unwrap();
-    assert_eq!(state.banner_expiry(), Some(Duration::ZERO));
-}
-
-#[test]
-fn an_error_banner_is_held_not_timed_out() {
-    // The regression the user hit: "could not store credential" vanished
-    // on the same five-second timer as every command result, before it
-    // could be read. An error suspends its own countdown outright -- even
-    // idle, even long past what would be the timeout, no expiry is
-    // scheduled for it. Only a dismiss (Esc) or `/clear` drops it.
+fn an_error_is_held_in_the_banner_until_dismissed() {
+    // "Could not store credential" vanished on the same timer as every
+    // command result, before it could be read. Only Esc or `/clear` drops it.
     let mut state = TuiState::new(status());
     state.notify_error("could not store credential: permission denied");
     assert!(state.banner_sticky());
-    state.pending_messages[0].at = Instant::now()
-        .checked_sub(BANNER_TIMEOUT + Duration::from_secs(60))
-        .unwrap();
-    assert_eq!(
-        state.banner_expiry(),
-        None,
-        "a held error never schedules its own auto-clear"
-    );
-}
-
-#[test]
-fn an_error_does_not_hold_the_messages_shown_beside_it() {
-    // The regression this replaces: a single sticky flag over the whole
-    // banner meant an error arriving beside a routine notice froze both
-    // until Esc, even though only the error needed holding. Each
-    // notice's clock is now its own.
-    let mut state = TuiState::new(status());
-    state.notify("fetching models from GitHub Copilot...");
-    state.notify_error("could not fetch Copilot models");
-    assert!(state.banner_sticky(), "the error is still held");
-    assert!(
-        state.banner_expiry().is_some(),
-        "the plain notice beside it still counts down on its own"
-    );
-
-    // Back-date the plain notice past its timeout, the way a long turn
-    // would, without touching the sticky one.
-    state.pending_messages[0].at = Instant::now()
-        .checked_sub(BANNER_TIMEOUT + Duration::from_secs(1))
-        .unwrap();
-    state.expire_banner();
-    assert_eq!(
-        notice_texts(&state),
-        ["Could not fetch Copilot models"],
-        "expiry drops the timed-out plain notice and leaves the sticky one"
-    );
-}
-
-#[test]
-fn a_fresh_notice_keeps_an_older_plain_one_company() {
-    // Without the refresh, an old notice sitting almost at its timeout
-    // when a second one arrives would vanish moments later, mid-read,
-    // while the second one is still fresh.
-    let mut state = TuiState::new(status());
-    state.notify("first");
-    state.pending_messages[0].at = Instant::now()
-        .checked_sub(BANNER_TIMEOUT - Duration::from_millis(10))
-        .unwrap();
-    state.notify("second");
-    let remaining = state.banner_expiry().expect("still counting down");
-    assert!(
-        remaining > Duration::from_millis(100),
-        "the first notice's clock was restarted by the second: {remaining:?}"
-    );
-}
-
-#[test]
-fn a_dismissed_error_banner_counts_down_again_for_later_notices() {
-    let mut state = TuiState::new(status());
-    state.notify_error("boom");
+    assert!(notice_texts(&state).is_empty(), "not in the transcript");
     state.clear_banner();
-    assert!(!state.banner_sticky(), "the dismiss releases the hold");
-    state.notify("ok");
-    assert!(
-        state.banner_expiry().is_some(),
-        "the next ordinary notice auto-clears as before"
+    assert!(!state.banner_sticky());
+}
+
+#[test]
+fn a_repeated_error_replaces_its_copy_instead_of_stacking() {
+    let mut state = TuiState::new(status());
+    state.notify_error("could not fetch Copilot models");
+    state.notify_error("could not store credential");
+    state.notify_error("could not fetch Copilot models");
+    assert_eq!(
+        error_texts(&state),
+        [
+            "Could not store credential",
+            "Could not fetch Copilot models"
+        ],
+        "one copy, moved to the newest"
     );
 }
 
@@ -514,15 +476,6 @@ fn a_pasted_secret_is_trimmed_before_it_joins_the_buffer() {
 }
 
 #[test]
-fn clear_banner_empties_messages() {
-    let mut state = TuiState::new(status());
-    state.notify("hi");
-    state.clear_banner();
-    assert!(state.pending_messages.is_empty());
-    assert_eq!(state.banner_expiry(), None);
-}
-
-#[test]
 fn an_acceptance_note_replaces_its_predecessor() {
     // Auto mode answers a prompt per tool call, so notes arrive in bursts.
     // One transient line means the newest replaces the older one -- the
@@ -548,12 +501,10 @@ fn an_acceptance_note_replaces_its_predecessor() {
 fn an_acceptance_note_expires_even_mid_turn() {
     // The note is a per-acceptance fact, not a banner the turn holds: a
     // tool that runs long after its acceptance must not pin the line over
-    // the transcript for the whole run. The banner's countdown, by
-    // contrast, is held while a turn streams.
+    // the transcript for the whole run.
     let mut state = TuiState::new(status());
     state.note_auto_accepted("run `sh -c make check`".into());
     state.streaming = true;
-    assert_eq!(state.banner_expiry(), None, "sanity: the banner is held");
     assert!(
         state.auto_accepted_expiry().is_some(),
         "the note's clock runs while a turn streams"

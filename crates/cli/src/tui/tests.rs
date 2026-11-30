@@ -5,7 +5,7 @@ use tokio::time::timeout;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::{starts_a_fresh_command, status_text, statusline_output};
+use super::{status_text, statusline_output};
 use crate::tui::testing::state_with;
 
 use crate::tui::TuiState;
@@ -28,33 +28,6 @@ fn status_text_shows_the_session_card() {
     assert!(
         text.contains("session file: /home/u/.summer/projects/-repo-x/sessions/abc123.jsonl"),
         "{text}"
-    );
-}
-
-#[test]
-fn starts_a_fresh_command_only_on_a_bare_leading_slash_or_question_mark() {
-    let slash = KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE);
-    assert!(
-        starts_a_fresh_command(&slash, ""),
-        "a `/` on an empty buffer starts a command"
-    );
-    assert!(
-        !starts_a_fresh_command(&slash, "src"),
-        "a `/` continuing a path (src/main.rs) is not a fresh command"
-    );
-    let question = KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE);
-    assert!(
-        starts_a_fresh_command(&question, ""),
-        "a `?` on an empty buffer starts a command"
-    );
-    assert!(
-        !starts_a_fresh_command(&question, "what is this"),
-        "a `?` ending a sentence is not a fresh command"
-    );
-    let other = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
-    assert!(
-        !starts_a_fresh_command(&other, ""),
-        "only `/` or `?` counts, not any key on an empty buffer"
     );
 }
 
