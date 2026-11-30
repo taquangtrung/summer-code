@@ -22,7 +22,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::tui::input::{CompletionKind, EditMode, InputEditor};
 use crate::tui::markdown::{
-    RULE, TAB_AS_SPACES, highlight_diff_line, render_markdown_cached, render_markdown_live,
+    FILL, RULE, TAB_AS_SPACES, highlight_diff_line, render_markdown_cached, render_markdown_live,
 };
 use crate::tui::state::{
     FoldRows, Item, PickerStage, PlanDisplay, PlanProgress, SecretInput, ToolStatus, ToolView,
@@ -647,22 +647,30 @@ fn wrapped_line_rows(line: &Line<'_>, width: usize) -> usize {
 /// Widen every rule the markdown drew (a line ending in [`RULE`]) to `width`,
 /// so a `---` or a code fence's frame spans the window instead of stopping at
 /// a fixed length that looked stubby on a wide terminal and wrapped on a
-/// narrow one.
+/// narrow one. A line ending in [`FILL`] is padded with spaces to `width` the
+/// same way, so its background runs to the edge; one already wider than the
+/// window wraps, and its band stops where its text does.
 fn fit_rules(lines: &mut [Line<'_>], width: u16) {
     for line in lines {
         let Some(last) = line.spans.last() else {
             continue;
         };
-        if last.content != RULE {
+        let is_rule = last.content == RULE;
+        if !is_rule && last.content != FILL {
             continue;
         }
         let before: usize = line.spans[..line.spans.len() - 1]
             .iter()
             .map(Span::width)
             .sum();
-        let fill = usize::from(width).saturating_sub(before).max(1);
+        let room = usize::from(width).saturating_sub(before);
         if let Some(last) = line.spans.last_mut() {
-            last.content = "─".repeat(fill).into();
+            last.content = if is_rule {
+                "─".repeat(room.max(1))
+            } else {
+                " ".repeat(room)
+            }
+            .into();
         }
     }
 }
@@ -1065,9 +1073,16 @@ pub fn item_text_with(item: &Item, expand: bool) -> Text<'static> {
         // One row per line of the message: a span drops its newlines, which
         // ran a multi-line provider error together into one unreadable row.
         Item::Error(message) => Text::from(
-            format!("error: {message}")
+            message
                 .lines()
-                .map(|line| Line::from(Span::styled(line.to_string(), theme::error())))
+                .enumerate()
+                .map(|(index, line)| {
+                    let label = if index == 0 { "error: " } else { "" };
+                    Line::from(vec![
+                        Span::styled(label, theme::error().add_modifier(Modifier::BOLD)),
+                        Span::styled(line.to_string(), theme::error()),
+                    ])
+                })
                 .collect::<Vec<_>>(),
         ),
         Item::Notice { text, collapsed } => notice_text(text, *collapsed && !expand),
@@ -1081,7 +1096,7 @@ pub fn item_text_with(item: &Item, expand: bool) -> Text<'static> {
 fn notice_text(text: &str, folded: bool) -> Text<'static> {
     let line = |row: &str| {
         Line::from(vec![
-            Span::styled(BODY_GUTTER, theme::muted()),
+            Span::styled(BODY_GUTTER, theme::marker()),
             Span::styled(row.to_string(), theme::secondary()),
         ])
     };
@@ -1172,6 +1187,8 @@ fn prompt_question_line(description: &str) -> Line<'static> {
 /// input box showed while it was being composed.
 fn user_lines(text: &str) -> Vec<Line<'static>> {
     let marker_style = theme::accent();
+    // A band behind the whole prompt, so each turn's start stands out when
+    // scrolling back through a long session.
     text.lines()
         .enumerate()
         .map(|(index, line)| {
@@ -1179,7 +1196,9 @@ fn user_lines(text: &str) -> Vec<Line<'static>> {
             Line::from(vec![
                 Span::styled(marker, marker_style),
                 Span::raw(line.to_string()),
+                Span::raw(FILL),
             ])
+            .patch_style(theme::prompt())
         })
         .collect()
 }
@@ -1188,10 +1207,13 @@ fn user_lines(text: &str) -> Vec<Line<'static>> {
 /// `thinking` while it still is (or when a rebuilt block has no timing).
 fn thinking_marker(duration: Option<Duration>) -> Line<'static> {
     let label = match duration {
-        Some(duration) => format!("ⓘ thought for {}", format_elapsed(duration)),
-        None => "ⓘ thinking".to_string(),
+        Some(duration) => format!("thought for {}", format_elapsed(duration)),
+        None => "thinking".to_string(),
     };
-    Line::from(Span::styled(label, theme::muted()))
+    Line::from(vec![
+        Span::styled("ⓘ ", theme::thinking()),
+        Span::styled(label, theme::muted().add_modifier(Modifier::ITALIC)),
+    ])
 }
 
 fn tool_text_with(view: &ToolView, expand: bool) -> Text<'static> {

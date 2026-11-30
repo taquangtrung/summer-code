@@ -1067,7 +1067,7 @@ fn a_selected_section_is_marked_and_scrolled_into_sight() {
     let cell = |col: usize| &buf.content()[header * buf.area.width as usize + col];
     assert_eq!(
         cell(0).bg,
-        Color::Indexed(237),
+        crate::tui::theme::selected().bg.unwrap(),
         "the selected row is highlighted"
     );
     assert_eq!(cell(2).fg, Color::Gray, "its text keeps its own colour");
@@ -1297,7 +1297,7 @@ fn the_selected_completion_keeps_its_colours_on_the_highlight() {
     let buf = terminal.backend().buffer();
     let width = buf.area.width as usize;
     let highlighted: Vec<usize> = (0..buf.area.height as usize)
-        .filter(|row| buf.content()[row * width].bg == Color::Indexed(237))
+        .filter(|row| buf.content()[row * width].bg == crate::tui::theme::selected().bg.unwrap())
         .collect();
     let [row] = highlighted.as_slice() else {
         panic!("one highlighted row: {highlighted:?}");
@@ -1307,6 +1307,34 @@ fn the_selected_completion_keeps_its_colours_on_the_highlight() {
         buf.content()[row * width].fg,
         Color::Blue,
         "the name keeps the accent"
+    );
+}
+
+#[test]
+fn a_prompt_and_a_code_block_each_sit_on_a_band_to_the_window_edge() {
+    let mut state = crate::tui::state::TuiState::new(status());
+    state.transcript.push(Item::User("hi".into()));
+    state
+        .transcript
+        .push(Item::Assistant("```rust\nlet x = 1;\n```".into()));
+    let input = InputEditor::new();
+    let mut terminal = Terminal::new(TestBackend::new(40, 16)).unwrap();
+    terminal
+        .draw(|frame| view(&mut state, &input, frame))
+        .unwrap();
+    let rows = frame_rows(&terminal);
+    let buf = terminal.backend().buffer();
+    let last_bg = |needle: &str| {
+        let row = rows
+            .iter()
+            .position(|row| row.contains(needle))
+            .unwrap_or_else(|| panic!("{needle}: {rows:#?}"));
+        buf.content()[(row + 1) * buf.area.width as usize - 1].bg
+    };
+    assert_eq!(last_bg("hi"), crate::tui::theme::prompt().bg.unwrap());
+    assert_eq!(
+        last_bg("let x = 1;"),
+        crate::tui::theme::code_block().bg.unwrap()
     );
 }
 

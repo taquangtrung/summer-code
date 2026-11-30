@@ -39,6 +39,12 @@ const RENDER_CACHE_ENTRIES: usize = 512;
 /// span holding exactly this.
 pub(crate) const RULE: &str = "────────────────────────────────";
 
+/// The stretchable tail of a line whose background spans the window, such as
+/// a code block's band: zero-width here, where no width is known, and widened
+/// with spaces in its own style by the view (see `view::fit_rules`), which
+/// recognizes it as a final span holding exactly this.
+pub(crate) const FILL: &str = "\u{2060}";
+
 /// What a tab is drawn as. Four, the width most code using tabs is written
 /// to be read at.
 pub(crate) const TAB_AS_SPACES: &str = "    ";
@@ -115,11 +121,10 @@ pub fn render_markdown(text: &str) -> Text<'static> {
                 };
                 let lang_label = code_lang.as_deref().unwrap_or("code");
                 lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("┌── {lang_label} "),
-                        Style::new().fg(Color::DarkGray),
-                    ),
-                    Span::styled(RULE, Style::new().fg(Color::DarkGray)),
+                    Span::styled("┌── ", Style::new().fg(theme::MUTED)),
+                    Span::styled(lang_label.to_string(), theme::marker()),
+                    Span::styled(" ", Style::new().fg(theme::MUTED)),
+                    Span::styled(RULE, Style::new().fg(theme::MUTED)),
                 ]));
             } else {
                 in_code_block = false;
@@ -130,24 +135,30 @@ pub fn render_markdown(text: &str) -> Text<'static> {
         }
 
         if in_code_block {
-            let mut spans = vec![Span::styled("│ ", Style::new().fg(Color::DarkGray))];
+            let mut spans = vec![Span::styled("│ ", Style::new().fg(theme::MUTED))];
             if code_lang.as_deref() == Some("diff") {
                 spans.extend(highlight_diff_line(line));
             } else {
                 spans.extend(highlight_code_line(line, code_lang.as_deref()));
             }
-            lines.push(Line::from(spans));
+            // The band runs behind the whole row, so a block reads as one
+            // piece from the prose around it.
+            spans.push(Span::raw(FILL));
+            lines.push(Line::from(spans).patch_style(theme::code_block()));
             continue;
         }
 
-        // Markdown headings: weight carries the level, not a colour per level
-        // and not the `#` marks, which are syntax rather than content.
+        // Markdown headings: a blue per level carries it, not the `#` marks,
+        // which are syntax rather than content.
         if let Some(rest) = line.strip_prefix("# ") {
-            lines.push(Line::from(Span::styled(rest.to_string(), theme::accent())));
+            lines.push(Line::from(Span::styled(
+                rest.to_string(),
+                theme::heading(1),
+            )));
         } else if let Some(rest) = line.strip_prefix("## ") {
             lines.push(Line::from(Span::styled(
                 rest.to_string(),
-                Style::new().add_modifier(Modifier::BOLD),
+                theme::heading(2),
             )));
         } else if let Some(rest) = line
             .strip_prefix("### ")
@@ -155,13 +166,13 @@ pub fn render_markdown(text: &str) -> Text<'static> {
         {
             lines.push(Line::from(Span::styled(
                 rest.to_string(),
-                theme::secondary().add_modifier(Modifier::BOLD),
+                theme::heading(3),
             )));
         } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
             let indent = line.len() - trimmed.len();
             let prefix = " ".repeat(indent);
             let content = &trimmed[2..];
-            let mut spans = vec![Span::raw(prefix), Span::styled("• ", theme::muted())];
+            let mut spans = vec![Span::raw(prefix), Span::styled("• ", theme::marker())];
             spans.extend(render_inline_markdown(content));
             lines.push(Line::from(spans));
         } else if let Some(dot_idx) = trimmed.find(". ")
@@ -174,12 +185,12 @@ pub fn render_markdown(text: &str) -> Text<'static> {
             let content = &trimmed[dot_idx + 2..];
             let mut spans = vec![
                 Span::raw(prefix),
-                Span::styled(format!("{num}. "), theme::muted()),
+                Span::styled(format!("{num}. "), theme::marker()),
             ];
             spans.extend(render_inline_markdown(content));
             lines.push(Line::from(spans));
         } else if let Some(rest) = line.strip_prefix("> ") {
-            let mut spans = vec![Span::styled("│ ", Style::new().fg(Color::DarkGray))];
+            let mut spans = vec![Span::styled("│ ", Style::new().fg(theme::MUTED))];
             let mut inner = render_inline_markdown(rest);
             for span in &mut inner {
                 span.style = span.style.add_modifier(Modifier::ITALIC);
@@ -189,7 +200,7 @@ pub fn render_markdown(text: &str) -> Text<'static> {
         } else if trimmed == "---" || trimmed == "***" || trimmed == "___" {
             lines.push(Line::from(Span::styled(
                 RULE,
-                Style::new().fg(Color::DarkGray),
+                Style::new().fg(theme::MUTED),
             )));
         } else {
             lines.push(Line::from(render_inline_markdown(line)));
@@ -207,7 +218,7 @@ pub fn render_markdown(text: &str) -> Text<'static> {
 /// The rule that closes a code block, the same stretchable length as the
 /// one that opens it.
 fn fence_footer() -> Line<'static> {
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(theme::MUTED);
     Line::from(vec![Span::styled("└", dim), Span::styled(RULE, dim)])
 }
 
@@ -305,7 +316,7 @@ pub(super) fn highlight_diff_line(line: &str) -> Vec<Span<'static>> {
     } else if let Some(rest) = line.strip_prefix('+') {
         ("+", rest, Color::Green)
     } else {
-        ("", line, Color::DarkGray)
+        ("", line, theme::MUTED)
     };
     let (open, close) = match prefix {
         "-" => ("[-", "-]"),
@@ -400,9 +411,7 @@ pub fn highlight_code_line(line: &str, lang: Option<&str>) -> Vec<Span<'static>>
             let comment: String = chars[i..].iter().collect();
             spans.push(Span::styled(
                 comment,
-                Style::new()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::ITALIC),
+                Style::new().fg(theme::MUTED).add_modifier(Modifier::ITALIC),
             ));
             break;
         }
@@ -498,10 +507,7 @@ pub fn highlight_code_line(line: &str, lang: Option<&str>) -> Vec<Span<'static>>
         }
 
         if "()[]{}".contains(ch) {
-            spans.push(Span::styled(
-                ch.to_string(),
-                Style::new().fg(Color::DarkGray),
-            ));
+            spans.push(Span::styled(ch.to_string(), Style::new().fg(theme::MUTED)));
             i += 1;
             continue;
         }
@@ -742,7 +748,7 @@ mod tests {
 
         let context = highlight_diff_line("  hello");
         assert_eq!(flatten(&context), "  hello");
-        assert!(context.iter().all(|s| s.style.fg == Some(Color::DarkGray)));
+        assert!(context.iter().all(|s| s.style.fg == Some(theme::MUTED)));
     }
 
     #[test]
