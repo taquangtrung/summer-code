@@ -181,6 +181,10 @@ pub struct TuiState {
     /// counted from the bottom alone, every streamed row pushed it up one.
     /// `None` at the tail, where nothing needs counting.
     pub scroll_anchor: Option<(u16, usize)>,
+    /// Which transcript item each on-screen transcript row belongs to, as of
+    /// the last frame, so a click can fold or unfold the section under it.
+    /// Written by the view, which is what knows the wrapping and the scroll.
+    pub fold_rows: FoldRows,
     /// Whether new tool calls render with their body expanded, toggled by
     /// `/tools`.
     ///
@@ -213,6 +217,15 @@ pub struct TuiState {
 /// against the content height each redraw -- the view is the one place that
 /// knows the wrapped line count and the viewport, the same reason
 /// [`TuiState::scroll_up`] is clamped there too.
+/// The transcript rows of the last frame, top to bottom from screen row
+/// `top`: the index of the foldable item each row draws, or `None` for a row
+/// that is not part of one (a reply, a spacer, or an overlay above it).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FoldRows {
+    pub top: u16,
+    pub owners: Vec<Option<usize>>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Detail {
     /// Wrapped rows from the top of the transcript.
@@ -332,6 +345,29 @@ pub enum Item {
     Notice { text: String, collapsed: bool },
     /// What a finished turn took, closing it in the transcript.
     TurnSummary(TurnSummary),
+}
+
+impl Item {
+    /// Whether this kind of item folds: thinking, a tool call, a notice.
+    pub fn folds(&self) -> bool {
+        matches!(
+            self,
+            Self::Notice { .. } | Self::Thinking { .. } | Self::Tool(_)
+        )
+    }
+
+    /// Fold an unfolded section or unfold a folded one, reporting whether this
+    /// kind of item folds at all.
+    pub fn toggle_fold(&mut self) -> bool {
+        match self {
+            Self::Notice { collapsed, .. } | Self::Thinking { collapsed, .. } => {
+                *collapsed = !*collapsed;
+            }
+            Self::Tool(view) => view.collapsed = !view.collapsed,
+            Self::Assistant(_) | Self::Error(_) | Self::TurnSummary(_) | Self::User(_) => {}
+        }
+        self.folds()
+    }
 }
 
 /// The one dim line that ends a turn: how long it ran, what it cost, and the
@@ -587,6 +623,19 @@ impl PlanDisplay {
 // ========================================================================
 
 impl TuiState {
+    /// Fold or unfold the section drawn on screen row `row`, as of the last
+    /// frame; `false` when no foldable section is there.
+    pub fn toggle_fold_at(&mut self, row: u16) -> bool {
+        let owner = row
+            .checked_sub(self.fold_rows.top)
+            .and_then(|offset| self.fold_rows.owners.get(usize::from(offset)))
+            .copied()
+            .flatten();
+        owner
+            .and_then(|index| self.transcript.get_mut(index))
+            .is_some_and(Item::toggle_fold)
+    }
+
     pub fn new(status: Status) -> Self {
         let execution_mode = status.execution_mode;
         Self {
@@ -623,6 +672,7 @@ impl TuiState {
             reported_violations: 0,
             scroll_up: 0,
             scroll_anchor: None,
+            fold_rows: FoldRows::default(),
             // Collapsed by default: a full transcript of tool output drowns the
             // conversation. `/tools` is what makes it reachable at all.
             expand_tools: false,

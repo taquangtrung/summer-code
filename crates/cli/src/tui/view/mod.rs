@@ -3,7 +3,7 @@
 //! [`view`] renders the fullscreen frame each redraw in the Claude Code / Pi
 //! shape: the transcript fills the window above an input box bounded by top and
 //! bottom rules, with a two-row status footer (the statusline and the editing
-//! mode, then a free row) pinned to the very bottom. [`transcript_text`] (the
+//! mode, then a free row) pinned to the very bottom. [`transcript_lines`] (the
 //! live view's rendering) and [`transcript_text_expanded`] (the pager's) share
 //! [`item_text_with`], which renders one [`Item`] with or without forced
 //! expansion.
@@ -25,8 +25,8 @@ use crate::tui::markdown::{
     RULE, TAB_AS_SPACES, highlight_diff_line, render_markdown_cached, render_markdown_live,
 };
 use crate::tui::state::{
-    Item, PickerStage, PlanDisplay, PlanProgress, SecretInput, ToolStatus, ToolView, TuiState,
-    TurnSummary, count, format_age, format_duration_compact, truncate,
+    FoldRows, Item, PickerStage, PlanDisplay, PlanProgress, SecretInput, ToolStatus, ToolView,
+    TuiState, TurnSummary, count, format_age, format_duration_compact, truncate,
 };
 use crate::tui::theme;
 
@@ -168,10 +168,11 @@ pub fn view(state: &mut TuiState, input: &InputEditor, frame: &mut Frame) {
 
     if areas.transcript.height > 0 {
         let content = areas.transcript;
-        let mut text = if state.transcript.is_empty() && !state.streaming {
-            welcome_text(state, content)
+        let (mut text, mut owners) = if state.transcript.is_empty() && !state.streaming {
+            (welcome_text(state, content), Vec::new())
         } else {
-            transcript_text(&state.transcript, state.streaming)
+            let (lines, owners) = transcript_lines(&state.transcript, false, state.streaming);
+            (Text::from(lines), owners)
         };
         if state.streaming {
             // The live progress line rides the tail of the conversation area,
@@ -253,6 +254,19 @@ pub fn view(state: &mut TuiState, input: &InputEditor, frame: &mut Frame) {
         );
         state.scroll_up = window.scroll_up;
         let visible = Text::from(text.lines.split_off(window.start));
+        // Lines added after the transcript (the spinner, the plan, a prompt)
+        // belong to no item.
+        owners.resize(text.lines.len() + visible.lines.len(), None);
+        state.fold_rows = FoldRows {
+            top: content.y,
+            owners: visible_owners(
+                &visible.lines,
+                &owners[window.start..],
+                content.width,
+                window.scroll,
+                content.height,
+            ),
+        };
         frame.render_widget(
             Paragraph::new(visible)
                 .wrap(wrap)
@@ -269,6 +283,10 @@ pub fn view(state: &mut TuiState, input: &InputEditor, frame: &mut Frame) {
             };
             frame.render_widget(Clear, row);
             frame.render_widget(Paragraph::new(scrolled_back_line(window.scroll_up)), row);
+            state
+                .fold_rows
+                .owners
+                .truncate(usize::from(content.height - 1));
         }
     }
 
@@ -277,7 +295,15 @@ pub fn view(state: &mut TuiState, input: &InputEditor, frame: &mut Frame) {
     // floats above *it*, so the banner gives back the rows the line took:
     // drawn independently of each other, the two would land on the same row.
     let accepted_rows = u16::from(render_auto_accepted(state, area, areas.input, frame));
-    render_pending_message(state, area, areas.input, accepted_rows, frame);
+    let banner_rows = render_pending_message(state, area, areas.input, accepted_rows, frame);
+    // A click on a row the overlays cover is a click on them, not on the
+    // section behind.
+    let uncovered = areas
+        .input
+        .y
+        .saturating_sub(accepted_rows + banner_rows)
+        .saturating_sub(state.fold_rows.top);
+    state.fold_rows.owners.truncate(usize::from(uncovered));
     render_picker_popup(state, input, area, areas.input, frame);
 
     render_input_box(state, input, areas.input, frame);
@@ -296,9 +322,9 @@ pub(crate) fn input_area(area: Rect, input: &InputEditor) -> Rect {
     Areas::of(area, input).input
 }
 
-/// The Ctrl+O detail pager: the same [`transcript_text`] the live view renders,
+/// The Ctrl+O detail pager: the same [`transcript_lines`] the live view renders,
 /// but filling the whole window above a one-line footer, scrolled by an offset
-/// vim motions own rather than follow-the-tail. Shares [`transcript_text`] and
+/// vim motions own rather than follow-the-tail. Shares [`transcript_lines`] and
 /// [`wrapped_height`] with the live view so an item looks identical in both.
 fn render_detail(state: &mut TuiState, area: Rect, frame: &mut Frame) {
     // The pager's rendering expands thinking and tool bodies whatever the
@@ -682,6 +708,27 @@ fn tail_window(lines: &[Line<'_>], width: u16, height: usize, scroll_up: usize) 
     }
 }
 
+/// Which item each of a `height`-row view's rows draws: `lines` and their
+/// `owners` from the window's first line, wrapped to `width`, with the first
+/// `scroll` rows above the view.
+fn visible_owners(
+    lines: &[Line<'_>],
+    owners: &[Option<usize>],
+    width: u16,
+    scroll: u16,
+    height: u16,
+) -> Vec<Option<usize>> {
+    lines
+        .iter()
+        .zip(owners)
+        .flat_map(|(line, owner)| {
+            std::iter::repeat_n(*owner, wrapped_line_rows(line, usize::from(width)))
+        })
+        .skip(usize::from(scroll))
+        .take(usize::from(height))
+        .collect()
+}
+
 /// The line an `offset`-rows-from-the-top view starts in, and the rows into
 /// that line it starts at.
 fn head_window(lines: &[Line<'_>], width: u16, offset: usize) -> (usize, u16) {
@@ -795,6 +842,7 @@ pub(crate) fn format_token_count(tokens: u64) -> String {
 ///
 /// `streaming` says the last item may still be growing, so a reply there is
 /// rendered without the markdown cache; see [`render_markdown_cached`].
+#[cfg(test)]
 pub fn transcript_text(transcript: &[Item], streaming: bool) -> Text<'static> {
     transcript_text_with(transcript, false, streaming)
 }
@@ -811,7 +859,18 @@ pub fn transcript_text_expanded(transcript: &[Item], streaming: bool) -> Text<'s
 }
 
 fn transcript_text_with(transcript: &[Item], expand: bool, streaming: bool) -> Text<'static> {
+    Text::from(transcript_lines(transcript, expand, streaming).0)
+}
+
+/// The transcript's lines, and beside each the index of the foldable item it
+/// draws, for [`FoldRows`].
+fn transcript_lines(
+    transcript: &[Item],
+    expand: bool,
+    streaming: bool,
+) -> (Vec<Line<'static>>, Vec<Option<usize>>) {
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut owners: Vec<Option<usize>> = Vec::new();
     let mut previous: Option<&Item> = None;
     for (index, item) in transcript.iter().enumerate() {
         // A reply that is only blank lines (the `\n\n` a model streams before
@@ -828,6 +887,7 @@ fn transcript_text_with(transcript: &[Item], expand: bool, streaming: bool) -> T
             lines.push(Line::raw(""));
         }
         previous = Some(item);
+        owners.resize(lines.len(), None);
         let growing = streaming && index + 1 == transcript.len();
         match item {
             Item::Assistant(text) if growing => {
@@ -835,8 +895,10 @@ fn transcript_text_with(transcript: &[Item], expand: bool, streaming: bool) -> T
             }
             _ => lines.extend(item_text_with(item, expand)),
         }
+        let owner = item.folds().then_some(index);
+        owners.resize(lines.len(), owner);
     }
-    Text::from(lines)
+    (lines, owners)
 }
 
 /// `text` without the blank lines that open or close it, keeping the first
@@ -946,7 +1008,7 @@ fn fitting_prefix(text: &str, width: usize) -> usize {
     text.len()
 }
 
-/// Render one [`Item`] to a [`Text`] block. Used by [`transcript_text`] and the
+/// Render one [`Item`] to a [`Text`] block. Used by [`transcript_lines`] and the
 /// snapshot tests, so an item looks the same the moment it streams and after it
 /// closes.
 pub fn item_text_with(item: &Item, expand: bool) -> Text<'static> {
@@ -1828,14 +1890,14 @@ fn render_pending_message(
     input_area: Rect,
     reserved: u16,
     frame: &mut Frame,
-) {
+) -> u16 {
     if state.pending_messages.is_empty() {
-        return;
+        return 0;
     }
     let baseline = input_area.y.saturating_sub(reserved);
     // There must be at least one row above it for the banner.
     if baseline <= area.y {
-        return;
+        return 0;
     }
     let available = baseline - area.y;
     // The banner says how it leaves, since no timeout will do it for the
@@ -1887,6 +1949,7 @@ fn render_pending_message(
     }
     lines.extend(all_lines.drain(visible_from..));
     frame.render_widget(Text::from(lines), message_area);
+    height
 }
 
 // ========================================================================

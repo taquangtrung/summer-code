@@ -57,7 +57,7 @@ use crate::tui::input::{EditMode, InputAction, InputEditor};
 use crate::tui::keybinding::keybindings_help_text;
 use crate::tui::login::{handle_secret_key, login, run_device_flow_login};
 use crate::tui::mention::expand_at_file_mentions;
-use crate::tui::mouse::{DisableWheel, EnableWheel, wheel, wheel_key};
+use crate::tui::mouse::{DisableWheel, EnableWheel, on_mouse, wheel_key};
 use crate::tui::picker::{
     effort_for, handle_picker_key, open_model_picker, open_model_picker_for, set_effort,
 };
@@ -414,7 +414,7 @@ async fn drive(cx: &mut DriverCx<'_>) -> Result<(), Box<dyn Error>> {
                 Some(key) if cx.state.pending_picker.is_some() => {
                     handle_picker_key(&mut cx.picker(), &key).await?;
                 }
-                _ => wheel(cx, &mouse),
+                _ => on_mouse(cx, &mouse),
             },
             Wake::Event(Some(Ok(event))) => {
                 if let Event::Key(key) = event
@@ -811,7 +811,7 @@ async fn run_turn(cx: &mut DriverCx<'_>, text: String) -> Result<bool, Box<dyn E
             event = cx.events.next() => match event {
                 Some(Ok(Event::Paste(text))) => route_paste(cx.state, cx.input, &text),
                 // The wheel works mid-turn for the reason PageUp does below.
-                Some(Ok(Event::Mouse(mouse))) => wheel(cx, &mouse),
+                Some(Ok(Event::Mouse(mouse))) => on_mouse(cx, &mouse),
                 Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
                     if is_ctrl_c(&key) {
                         // First Ctrl-C during a turn interrupts it. The turn task

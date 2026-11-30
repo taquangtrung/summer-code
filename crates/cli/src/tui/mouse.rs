@@ -1,6 +1,7 @@
-//! The mouse wheel: scroll whatever region the pointer is over.
+//! The mouse: the wheel scrolls whatever region the pointer is over, and a
+//! click folds or unfolds the transcript section under it.
 //!
-//! Only the wheel is wanted, but no terminal protocol reports the wheel alone.
+//! No terminal protocol reports the wheel alone.
 //! The narrowest mode that does is X10-compatible button tracking (`?1000`),
 //! which also reports clicks, so while it is on a plain drag no longer selects
 //! text and Shift+drag does instead, the bypass every mainstream terminal
@@ -11,7 +12,9 @@
 use std::fmt;
 
 use ratatui::crossterm::Command;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 
 use crate::tui::DriverCx;
 use crate::tui::detail::scroll_detail;
@@ -34,7 +37,7 @@ const DISABLE_WHEEL: &str = "\x1b[?1006l\x1b[?1000l";
 // Data Structures
 // ========================================================================
 
-/// Turn on the wheel reporting [`wheel`] reads.
+/// Turn on the wheel and click reporting [`on_mouse`] reads.
 pub(super) struct EnableWheel;
 
 /// Give the mouse back to the terminal, undoing [`EnableWheel`].
@@ -103,14 +106,26 @@ impl Command for DisableWheel {
 // Functions
 // ========================================================================
 
-/// Scroll the region under the pointer by one wheel notch. Any other mouse
-/// event (a click, a release) is ignored.
+/// Scroll the region under the pointer by one wheel notch, or fold or unfold
+/// the transcript section under a left click. Any other mouse event (a
+/// release, another button) is ignored.
 ///
 /// The open detail pager fills the window, so it takes every notch wherever
 /// the pointer is. An open API-key entry takes none: the prompt under it is
 /// not what is being typed, and Up there would recall history into it.
-pub(super) fn wheel(cx: &mut DriverCx<'_>, event: &MouseEvent) {
+pub(super) fn on_mouse(cx: &mut DriverCx<'_>, event: &MouseEvent) {
     if cx.state.pending_secret.is_some() {
+        return;
+    }
+    if event.kind == MouseEventKind::Down(MouseButton::Left) {
+        // The pager shows every section unfolded, and a menu floating over
+        // the transcript is what the click landed on.
+        let covered = cx.state.detail.is_some()
+            || cx.state.pending_picker.is_some()
+            || cx.input.completion().is_some();
+        if !covered {
+            cx.state.toggle_fold_at(event.row);
+        }
         return;
     }
     let frame = match cx.terminal.size() {
@@ -170,8 +185,6 @@ fn scroll_for(event: &MouseEvent, input_top: u16) -> Option<Scroll> {
 
 #[cfg(test)]
 mod tests {
-    use ratatui::crossterm::event::MouseButton;
-
     use super::*;
 
     fn at_row(kind: MouseEventKind, row: u16) -> MouseEvent {

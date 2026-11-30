@@ -989,6 +989,90 @@ fn a_notice_reads_as_chat_and_an_error_as_a_red_banner() {
     );
 }
 
+/// Every row of the frame, top to bottom.
+fn frame_rows(terminal: &Terminal<TestBackend>) -> Vec<String> {
+    let buf = terminal.backend().buffer();
+    buf.content()
+        .chunks(buf.area.width as usize)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+        .collect()
+}
+
+#[test]
+fn a_click_on_a_section_unfolds_it_and_a_second_folds_it() {
+    let mut state = crate::tui::state::TuiState::new(status());
+    state.transcript.push(Item::User("hi".into()));
+    state.notify("Usage Dashboard\nInput Tokens: 100\nOutput Tokens: 200\na\nb\nc\nd");
+    let input = InputEditor::new();
+    let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+    terminal
+        .draw(|frame| view(&mut state, &input, frame))
+        .unwrap();
+    let rows = frame_rows(&terminal);
+    let header = rows
+        .iter()
+        .position(|row| row.contains("Usage Dashboard …"))
+        .expect("the notice opens folded") as u16;
+    let user_row = rows.iter().position(|row| row.contains("hi")).unwrap() as u16;
+    assert!(!state.toggle_fold_at(user_row), "a prompt does not fold");
+
+    assert!(state.toggle_fold_at(header));
+    terminal
+        .draw(|frame| view(&mut state, &input, frame))
+        .unwrap();
+    let rows = frame_rows(&terminal);
+    assert!(
+        rows.iter().any(|row| row.contains("│ Input Tokens: 100")),
+        "unfolded: {rows:#?}"
+    );
+
+    let body = rows
+        .iter()
+        .position(|row| row.contains("│ Output Tokens: 200"))
+        .unwrap() as u16;
+    assert!(
+        state.toggle_fold_at(body),
+        "any row of the section folds it"
+    );
+    terminal
+        .draw(|frame| view(&mut state, &input, frame))
+        .unwrap();
+    assert!(
+        frame_rows(&terminal)
+            .iter()
+            .any(|row| row.contains("Usage Dashboard …")),
+        "folded again"
+    );
+}
+
+#[test]
+fn a_click_on_the_error_banner_does_not_reach_the_section_behind_it() {
+    let mut state = crate::tui::state::TuiState::new(status());
+    state
+        .transcript
+        .push(Item::User("first\nsecond\nthird".into()));
+    state.notify("Usage Dashboard\n1\n2\n3\n4\n5\n6");
+    state.notify_error("something broke");
+    let input = InputEditor::new();
+    // Tall enough that the folded notice sits at the bottom of the
+    // transcript, under the two banner rows.
+    let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+    terminal
+        .draw(|frame| view(&mut state, &input, frame))
+        .unwrap();
+    let rows = frame_rows(&terminal);
+    let banner: Vec<u16> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.contains("Something broke") || row.contains("Esc to dismiss"))
+        .map(|(index, _)| index as u16)
+        .collect();
+    assert_eq!(banner.len(), 2, "the error and its hint: {rows:#?}");
+    for row in banner {
+        assert!(!state.toggle_fold_at(row), "row {row}: {rows:#?}");
+    }
+}
+
 #[test]
 fn a_folded_notice_shows_its_first_line_and_how_many_more() {
     let text = item_text_with(
