@@ -88,8 +88,15 @@ pub(crate) const FOLD_CLOSED: &str = "▸ ";
 pub(crate) const FOLD_OPEN: &str = "▾ ";
 
 /// What leads a section's first row when there is nothing to fold, so its
-/// own glyph lines up with the rows that have a triangle.
+/// own glyph lines up with the rows that have a triangle. Also what indents a
+/// section's body, which puts its gutter under that glyph.
 const FOLD_NONE: &str = "  ";
+
+/// The glyph a notice's first row carries where a tool row has its status.
+const NOTICE_GLYPH: &str = "• ";
+
+/// What parts a tool's arguments from what the call came to.
+const NOTE_SEPARATOR: &str = " · ";
 
 /// The rule down the left of a tool's output, tying it to the row above.
 const BODY_GUTTER: &str = "│ ";
@@ -926,8 +933,11 @@ fn transcript_lines(
         }
         // A run of tool calls is one block, the way a shell history reads:
         // a blank row between every call spent half the screen on spacing.
-        let consecutive_tools =
-            matches!(item, Item::Tool(_)) && matches!(previous, Some(Item::Tool(_)));
+        // Notices the same way: a burst of command results is one block.
+        let consecutive_tools = matches!(
+            (previous, item),
+            (Some(Item::Tool(_)), Item::Tool(_)) | (Some(Item::Notice { .. }), Item::Notice { .. })
+        );
         if previous.is_some() && !consecutive_tools {
             lines.push(Line::raw(""));
         }
@@ -1070,11 +1080,14 @@ pub fn item_text_with(item: &Item, expand: bool) -> Text<'static> {
             header.spans.insert(0, fold_mark(true, folded));
             let mut lines = vec![header];
             if !folded {
-                lines.extend(
-                    text.lines()
-                        .map(|line| Line::from(Span::styled(line.to_string(), theme::muted()))),
-                );
+                lines.extend(text.lines().map(|line| {
+                    Line::from(vec![
+                        Span::styled(BODY_GUTTER, theme::muted()),
+                        Span::styled(line.to_string(), theme::muted()),
+                    ])
+                }));
             }
+            indent_body(&mut lines);
             Text::from(lines)
         }
         Item::Tool(view) => tool_text_with(view, expand),
@@ -1102,30 +1115,38 @@ pub fn item_text_with(item: &Item, expand: bool) -> Text<'static> {
 /// output. One of several lines leads with a fold triangle in the gutter's
 /// place; folded, it shows its first line and how many more there are.
 fn notice_text(text: &str, folded: bool) -> Text<'static> {
-    let line = |lead: Span<'static>, row: &str| {
-        Line::from(vec![
-            lead,
-            Span::styled(row.to_string(), theme::secondary()),
-        ])
-    };
-    let gutter = || Span::styled(BODY_GUTTER, theme::marker());
     let mut rows = text.lines();
     let first = rows.next().unwrap_or_default();
     let rest: Vec<&str> = rows.collect();
-    if rest.is_empty() {
-        return Text::from(line(gutter(), first));
-    }
-    let mut header = line(fold_mark(true, folded), first);
-    if folded {
+    let mut header = Line::from(vec![
+        fold_mark(!rest.is_empty(), folded),
+        Span::styled(NOTICE_GLYPH, theme::marker()),
+        Span::styled(first.to_string(), theme::secondary()),
+    ]);
+    if folded && !rest.is_empty() {
         header.push_span(Span::styled(
-            format!(" +{} lines", rest.len()),
+            format!("{NOTE_SEPARATOR}+{} lines", rest.len()),
             theme::muted(),
         ));
         return Text::from(header);
     }
     let mut lines = vec![header];
-    lines.extend(rest.into_iter().map(|row| line(gutter(), row)));
+    lines.extend(rest.into_iter().map(|row| {
+        Line::from(vec![
+            Span::styled(BODY_GUTTER, theme::marker()),
+            Span::styled(row.to_string(), theme::secondary()),
+        ])
+    }));
+    indent_body(&mut lines);
     Text::from(lines)
+}
+
+/// Indent every row of a section after its first by [`FOLD_NONE`], so the
+/// body's gutter sits under the header's glyph rather than its triangle.
+fn indent_body(lines: &mut [Line<'static>]) {
+    for line in lines.iter_mut().skip(1) {
+        line.spans.insert(0, Span::raw(FOLD_NONE));
+    }
 }
 
 /// The triangle that leads a section's first row: closed or open when it has
@@ -1260,7 +1281,8 @@ fn tool_text_with(view: &ToolView, expand: bool) -> Text<'static> {
         } else {
             glyph_style
         };
-        header.push(Span::styled(format!(" {note}"), style));
+        header.push(Span::styled(NOTE_SEPARATOR, theme::muted()));
+        header.push(Span::styled(note.clone(), style));
     }
     let folded = view.collapsed && !expand;
     // A collapsed failure still shows why, on one row: the first error line
@@ -1322,6 +1344,7 @@ fn tool_text_with(view: &ToolView, expand: bool) -> Text<'static> {
             lines.push(more_lines(format!("… +{hidden} lines (Ctrl+O for all)")));
         }
     }
+    indent_body(&mut lines);
     Text::from(lines)
 }
 

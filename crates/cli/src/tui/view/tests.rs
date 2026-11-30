@@ -969,8 +969,8 @@ fn a_notice_reads_as_chat_and_an_error_as_a_red_banner() {
         .collect();
     let info_row = rows
         .iter()
-        .position(|row| row.starts_with("│ Routine update"))
-        .expect("the notice is in the transcript, in the gutter");
+        .position(|row| row.starts_with("  • Routine update"))
+        .expect("the notice is in the transcript, with its glyph");
     let error_row = rows
         .iter()
         .position(|row| row.contains("Something broke"))
@@ -978,7 +978,7 @@ fn a_notice_reads_as_chat_and_an_error_as_a_red_banner() {
 
     let fg_at = |row: usize, col: usize| buf.content()[row * width + col].fg;
     assert_eq!(
-        fg_at(info_row, 2),
+        fg_at(info_row, 4),
         Color::Gray,
         "a notice is secondary text"
     );
@@ -1011,7 +1011,7 @@ fn a_click_on_a_section_unfolds_it_and_a_second_folds_it() {
     let rows = frame_rows(&terminal);
     let header = rows
         .iter()
-        .position(|row| row.contains("▸ Usage Dashboard"))
+        .position(|row| row.contains("▸ • Usage Dashboard"))
         .expect("the notice opens folded") as u16;
     let user_row = rows.iter().position(|row| row.contains("hi")).unwrap() as u16;
     assert!(!state.toggle_fold_at(user_row), "a prompt does not fold");
@@ -1040,7 +1040,7 @@ fn a_click_on_a_section_unfolds_it_and_a_second_folds_it() {
     assert!(
         frame_rows(&terminal)
             .iter()
-            .any(|row| row.contains("▸ Usage Dashboard")),
+            .any(|row| row.contains("▸ • Usage Dashboard")),
         "folded again"
     );
 }
@@ -1070,7 +1070,7 @@ fn a_selected_section_is_marked_and_scrolled_into_sight() {
         crate::tui::theme::selected().bg.unwrap(),
         "the selected row is highlighted"
     );
-    assert_eq!(cell(2).fg, Color::Gray, "its text keeps its own colour");
+    assert_eq!(cell(4).fg, Color::Gray, "its text keeps its own colour");
     assert!(
         !state.reveal_section,
         "revealed once, then left to the user"
@@ -1131,7 +1131,7 @@ fn a_folded_notice_shows_its_first_line_and_how_many_more() {
         false,
     )
     .to_string();
-    assert_eq!(text, "▸ Usage Dashboard +2 lines");
+    assert_eq!(text, "▸ • Usage Dashboard · +2 lines");
 }
 
 #[test]
@@ -2159,14 +2159,14 @@ fn a_failed_command_reads_as_one_with_its_code_and_error_line() {
     let lines = item_text_with(&state.transcript[0], false).lines;
     let row = &lines[0];
     assert!(
-        row.to_string().starts_with("▸ ✗ shell pytest -q exit 1"),
+        row.to_string().starts_with("▸ ✗ shell pytest -q · exit 1"),
         "{row}"
     );
     assert_eq!(row.spans[1].style, theme::error(), "the failure glyph");
     assert_eq!(lines.len(), 2, "the row, then the line that says why");
     assert_eq!(
         lines[1].to_string(),
-        format!("{BODY_GUTTER}E   AssertionError: got 99"),
+        format!("{FOLD_NONE}{BODY_GUTTER}E   AssertionError: got 99"),
         "the marked error line, not the first line of output"
     );
 }
@@ -2195,11 +2195,11 @@ fn an_edit_diff_numbers_its_lines_and_drops_the_file_header() {
     assert_eq!(
         rows[1..],
         [
-            "│ @@ -9,3 +9,3 @@",
-            "│  9   keep",
-            "│ 10 --- sql comment",
-            "│ 10 + new",
-            "│ 11   tail",
+            "  │ @@ -9,3 +9,3 @@",
+            "  │  9   keep",
+            "  │ 10 --- sql comment",
+            "  │ 10 + new",
+            "  │ 11   tail",
         ]
     );
     let pager = item_text_with(&edit, true).to_string();
