@@ -529,8 +529,26 @@ fn render_completion_popup(input: &InputEditor, area: Rect, input_area: Rect, fr
         width: area.width,
         height,
     };
+    // A command name replaces the whole buffer, so it is shown the way it is
+    // typed, `/`-prefixed; a provider id fills an argument after `/login `,
+    // which already has its own slash.
+    let names: Vec<String> = completion
+        .matches
+        .iter()
+        .map(|row| match completion.kind {
+            CompletionKind::Command => format!("/{}", row.name),
+            CompletionKind::LoginProvider => row.name.to_string(),
+            CompletionKind::File => format!("@{}", row.name),
+        })
+        .collect();
+    // Every description starts in one column, past the widest name.
+    let name_width = names
+        .iter()
+        .map(|name| UnicodeWidthStr::width(name.as_str()))
+        .max()
+        .unwrap_or(0);
     let mut lines: Vec<Line> = Vec::with_capacity(completion.matches.len());
-    for (index, row) in completion.matches.iter().enumerate() {
+    for (index, (row, name)) in completion.matches.iter().zip(names).enumerate() {
         let selected = index == completion.selected;
         let name_style = if selected {
             theme::selected()
@@ -542,16 +560,10 @@ fn render_completion_popup(input: &InputEditor, area: Rect, input_area: Rect, fr
         } else {
             theme::muted()
         };
-        // A command name replaces the whole buffer, so it is shown the way it
-        // is typed, `/`-prefixed; a provider id fills an argument after
-        // `/login `, which already has its own slash.
-        let name = match completion.kind {
-            CompletionKind::Command => format!("/{}", row.name),
-            CompletionKind::LoginProvider => row.name.to_string(),
-            CompletionKind::File => format!("@{}", row.name),
-        };
+        let pad = name_width - UnicodeWidthStr::width(name.as_str());
         lines.push(Line::from(vec![
             Span::styled(name, name_style),
+            Span::styled(" ".repeat(pad), name_style),
             Span::styled(format!("  {}", row.description), desc_style),
         ]));
     }

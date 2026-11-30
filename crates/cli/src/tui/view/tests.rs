@@ -1083,6 +1083,56 @@ fn login_provider_completion_popup_renders_above_the_input_box() {
 }
 
 #[test]
+fn command_completion_descriptions_start_in_one_column() {
+    let mut state = crate::tui::state::TuiState::new(status());
+    let mut input = InputEditor::new();
+    input.handle(ratatui::crossterm::event::KeyEvent::new(
+        ratatui::crossterm::event::KeyCode::Char('/'),
+        ratatui::crossterm::event::KeyModifiers::NONE,
+    ));
+
+    let backend = TestBackend::new(100, 40);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| view(&mut state, &input, frame))
+        .unwrap();
+
+    let buffer = terminal.backend().buffer();
+    let rows: Vec<String> = (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol().to_string())
+                .collect()
+        })
+        .collect();
+    let is_rule = |r: &String| r.contains('─');
+    let bottom = rows
+        .iter()
+        .rposition(is_rule)
+        .expect("the input box's bottom rule");
+    let rule = rows[..bottom]
+        .iter()
+        .rposition(is_rule)
+        .expect("the input box's top rule");
+    // The menu is the run of `/` rows just above the input box; the welcome
+    // screen above it has `/` rows of its own.
+    let columns: Vec<usize> = rows[..rule]
+        .iter()
+        .rev()
+        .take_while(|row| row.starts_with('/'))
+        .map(|row| {
+            let name_end = row.find(' ').unwrap();
+            name_end + row[name_end..].find(|c: char| c != ' ').unwrap()
+        })
+        .collect();
+    assert!(columns.len() > 1, "the menu lists several commands");
+    assert!(
+        columns.windows(2).all(|pair| pair[0] == pair[1]),
+        "descriptions start at {columns:?}"
+    );
+}
+
+#[test]
 fn a_provider_picker_renders_every_choice() {
     let mut state = crate::tui::state::TuiState::new(status());
     state.pending_picker = Some(crate::tui::state::PickerDisplay {
