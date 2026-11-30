@@ -792,10 +792,10 @@ fn an_idle_turn_renders_the_editable_prompt() {
 }
 
 #[test]
-fn the_status_footer_is_one_row_holding_the_statusline_and_the_mode() {
-    // One footer row: the session facts and the editing mode share it, so a
-    // short frame never has to choose between them. `auto`, since the default
-    // mode is not shown.
+fn the_status_footer_is_two_rows_with_the_statusline_and_the_mode_on_the_first() {
+    // Two footer rows: the session facts and the editing mode share the
+    // first, so a short frame never has to choose between them, and the
+    // second stays free. `auto`, since the default mode is not shown.
     let mut state = crate::tui::state::TuiState::new(status());
     state.status.execution_mode = crate::mode::ExecutionMode::Auto;
     let input = InputEditor::new();
@@ -811,10 +811,16 @@ fn the_status_footer_is_one_row_holding_the_statusline_and_the_mode() {
             .chunks(width)
             .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
             .collect();
-        let last = rows.last().expect("a footer row");
+        let [.., footer, last] = rows.as_slice() else {
+            panic!("two footer rows: {rows:?}");
+        };
         assert!(
-            last.contains("mock") && last.contains("auto"),
-            "the last row carries both: {rows:?}"
+            footer.contains("mock") && footer.contains("auto"),
+            "the first footer row carries both: {rows:?}"
+        );
+        assert!(
+            last.trim().is_empty(),
+            "the second footer row is free: {rows:?}"
         );
     }
 }

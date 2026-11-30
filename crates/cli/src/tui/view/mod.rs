@@ -2,10 +2,11 @@
 //!
 //! [`view`] renders the fullscreen frame each redraw in the Claude Code / Pi
 //! shape: the transcript fills the window above an input box bounded by top and
-//! bottom rules, with a two-line status footer (the statusline, then the
-//! editing mode) pinned to the very bottom. [`transcript_text`] stitches
-//! [`transcript_text_expanded`] (the pager's rendering) share [`item_text_with`],
-//! which renders one [`Item`] with or without forced expansion.
+//! bottom rules, with a two-row status footer (the statusline and the editing
+//! mode, then a free row) pinned to the very bottom. [`transcript_text`] (the
+//! live view's rendering) and [`transcript_text_expanded`] (the pager's) share
+//! [`item_text_with`], which renders one [`Item`] with or without forced
+//! expansion.
 //!
 //! Snapshot-tested against ratatui's `TestBackend`: the terminal is untestable,
 //! so the one pure function that turns state into pixels is what gets the test.
@@ -92,8 +93,9 @@ const BODY_GUTTER: &str = "│ ";
 /// the file, so the view drops this line and shows the diff.
 const EDIT_RESULT_PREFIX: &str = "Successfully replaced in ";
 
-/// The status footer's height: the statusline and the editing mode share it.
-const STATUS_ROWS: u16 = 1;
+/// The status footer's height. The statusline and the editing mode share the
+/// first row; the second is kept free below it.
+const STATUS_ROWS: u16 = 2;
 
 /// What a collapsed failed command's error line is picked by: the words test
 /// runners and compilers open or mark an error with (Rust's `error:` and
