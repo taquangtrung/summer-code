@@ -1064,11 +1064,13 @@ fn a_selected_section_is_marked_and_scrolled_into_sight() {
         .position(|row| row.contains("The section"))
         .unwrap_or_else(|| panic!("scrolled to the selection: {rows:#?}"));
     let buf = terminal.backend().buffer();
+    let cell = |col: usize| &buf.content()[header * buf.area.width as usize + col];
     assert_eq!(
-        buf.content()[header * buf.area.width as usize].bg,
-        Color::Blue,
+        cell(0).bg,
+        Color::Indexed(237),
         "the selected row is highlighted"
     );
+    assert_eq!(cell(2).fg, Color::Gray, "its text keeps its own colour");
     assert!(
         !state.reveal_section,
         "revealed once, then left to the user"
@@ -1277,6 +1279,34 @@ fn command_completion_descriptions_start_in_one_column() {
     assert!(
         columns.windows(2).all(|pair| pair[0] == pair[1]),
         "descriptions start at {columns:?}"
+    );
+}
+
+#[test]
+fn the_selected_completion_keeps_its_colours_on_the_highlight() {
+    let mut state = crate::tui::state::TuiState::new(status());
+    let mut input = InputEditor::new();
+    input.handle(ratatui::crossterm::event::KeyEvent::new(
+        ratatui::crossterm::event::KeyCode::Char('/'),
+        ratatui::crossterm::event::KeyModifiers::NONE,
+    ));
+    let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+    terminal
+        .draw(|frame| view(&mut state, &input, frame))
+        .unwrap();
+    let buf = terminal.backend().buffer();
+    let width = buf.area.width as usize;
+    let highlighted: Vec<usize> = (0..buf.area.height as usize)
+        .filter(|row| buf.content()[row * width].bg == Color::Indexed(237))
+        .collect();
+    let [row] = highlighted.as_slice() else {
+        panic!("one highlighted row: {highlighted:?}");
+    };
+    assert_eq!(buf.content()[row * width].symbol(), "/");
+    assert_eq!(
+        buf.content()[row * width].fg,
+        Color::Blue,
+        "the name keeps the accent"
     );
 }
 

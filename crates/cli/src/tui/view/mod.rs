@@ -597,17 +597,13 @@ fn render_completion_popup(input: &InputEditor, area: Rect, input_area: Rect, fr
         .unwrap_or(0);
     let mut lines: Vec<Line> = Vec::with_capacity(completion.matches.len());
     for (index, (row, name)) in completion.matches.iter().zip(names).enumerate() {
-        let selected = index == completion.selected;
-        let name_style = if selected {
+        let highlight = if index == completion.selected {
             theme::selected()
         } else {
-            theme::accent()
+            Style::new()
         };
-        let desc_style = if selected {
-            theme::selected()
-        } else {
-            theme::muted()
-        };
+        let name_style = theme::accent().patch(highlight);
+        let desc_style = theme::muted().patch(highlight);
         let pad = name_width - UnicodeWidthStr::width(name.as_str());
         lines.push(Line::from(vec![
             Span::styled(name, name_style),
