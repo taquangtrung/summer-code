@@ -361,8 +361,8 @@ impl Areas {
         let content_width = (area.width as usize).saturating_sub(2).max(1);
         let (visual_lines, _, _) = wrap_prompt(input.buffer(), input.cursor(), content_width);
         let input_rows = (visual_lines.len() as u16).clamp(1, MAX_INPUT_ROWS);
-        // Plus one for the rule above the prompt.
-        let input_height = (input_rows + 1).min(area.height.saturating_sub(status_height));
+        // Plus two for the top and bottom rules.
+        let input_height = (input_rows + 2).min(area.height.saturating_sub(status_height));
         let transcript_height = area.height.saturating_sub(status_height + input_height);
 
         Self {
@@ -392,11 +392,11 @@ impl Areas {
 /// into the area. A pending permission question during reasoning renders
 /// directly in the transcript below the conversation.
 fn render_input_box(state: &TuiState, input: &InputEditor, area: Rect, frame: &mut Frame) {
-    let inner = if area.height >= 2 {
+    let inner = if area.height >= 3 {
         // Dim rules, like Claude Code's, so the band frames the prompt without
         // competing with it.
         let rules = Block::new()
-            .borders(Borders::TOP)
+            .borders(Borders::TOP | Borders::BOTTOM)
             .border_style(theme::muted());
         let block = match input.edit_mode() {
             EditMode::Emacs => rules,
