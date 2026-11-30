@@ -24,6 +24,11 @@
 //!   each notch into Up or Down, which scrolled the prompt's history rather than
 //!   the transcript under the pointer. The cost is that a plain drag no longer
 //!   selects text; Shift+drag does, in every mainstream terminal emulator.
+//! - **Unambiguous keys.** The kitty keyboard protocol is requested (see
+//!   [`enable_key_disambiguation`]), because the legacy encoding sends Alt as
+//!   an ESC in front of the key, which a terminal or a parser can get wrong:
+//!   Winter Term sent Alt+Up as `ESC ESC [1;3A`, which reads as Esc and then
+//!   five typed characters.
 
 use std::error::Error;
 use std::io;
@@ -38,7 +43,8 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEventKind,
-    KeyModifiers,
+    KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
@@ -242,6 +248,7 @@ pub async fn run(mut engine: Engine, session: Session) -> Result<(), Box<dyn Err
         let _ = disable_raw_mode();
         return Err(error.into());
     }
+    enable_key_disambiguation();
     claim_title(&state, false);
     // The `@` index, built off the UI thread so the first `@` does not wait.
     std::thread::spawn(file_index::warm);
@@ -1438,6 +1445,7 @@ fn compose_in_external_editor(cx: &mut DriverCx<'_>) {
         EnableBracketedPaste,
         EnableWheel
     );
+    enable_key_disambiguation();
     claim_title(cx.state, false);
     let _ = cx.terminal.clear();
     match status {
@@ -1582,11 +1590,13 @@ fn redraw(
     drawn
 }
 
-/// Restore the shell after the TUI: leave the alternate screen, drop raw mode,
-/// and flush. Safe to call when the terminal is already restored — every step
-/// ignores its error — so the panic hook and every exit path can share it.
+/// Restore the shell after the TUI: give back the keyboard protocol, leave the
+/// alternate screen, drop raw mode, and flush. Safe to call when the terminal
+/// is already restored (every step ignores its error), so the panic hook and
+/// every exit path can share it.
 fn restore_terminal() {
     let _ = io::Write::write_all(&mut io::stdout(), POP_TITLE.as_bytes());
+    let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
     let _ = execute!(
         io::stdout(),
         DisableWheel,
@@ -1595,6 +1605,23 @@ fn restore_terminal() {
     );
     let _ = disable_raw_mode();
     let _ = io::Write::flush(&mut io::stdout());
+}
+
+/// Ask the terminal for the kitty keyboard protocol's unambiguous encoding:
+/// a modified key arrives as one escape sequence carrying its modifiers, and
+/// Esc as one of its own, instead of the legacy ESC prefix. Only the
+/// disambiguation level, so plain text, Enter, Tab and Backspace keep their
+/// legacy bytes and no key-release events arrive. Given back by
+/// [`restore_terminal`].
+///
+/// Sent on its own, its error ignored: a terminal that does not speak the
+/// protocol ignores the request, and the Windows console, which reports keys
+/// through input records rather than escape sequences, has nothing to switch.
+fn enable_key_disambiguation() {
+    let _ = execute!(
+        io::stdout(),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    );
 }
 
 /// Save the terminal's own title and show this session's in its place, given
