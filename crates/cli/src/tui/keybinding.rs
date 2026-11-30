@@ -60,6 +60,18 @@ const KEYBINDINGS: &[KeyBindingSpec] = &[
         description: "scroll the transcript",
     },
     KeyBindingSpec {
+        keys: "Alt+Up / Alt+Down",
+        description: "select a section: thinking, a tool call, a notice",
+    },
+    KeyBindingSpec {
+        keys: "Up/Down, Enter, Esc",
+        description: "with a section selected: move, fold or unfold, leave",
+    },
+    KeyBindingSpec {
+        keys: "Click",
+        description: "fold or unfold the section under the pointer",
+    },
+    KeyBindingSpec {
         keys: "Mouse wheel",
         description: "scroll what the pointer is over: transcript, prompt, list",
     },

@@ -185,6 +185,14 @@ pub struct TuiState {
     /// the last frame, so a click can fold or unfold the section under it.
     /// Written by the view, which is what knows the wrapping and the scroll.
     pub fold_rows: FoldRows,
+    /// The transcript section the keyboard has selected to fold or unfold,
+    /// by index; `None` while keys go to the prompt. Checked against the
+    /// transcript on every use, since a rewind or `/clear` can take the item
+    /// away underneath it.
+    pub selected_section: Option<usize>,
+    /// The selection moved or its section changed size since the last frame,
+    /// so the view should scroll it into sight.
+    pub reveal_section: bool,
     /// Whether new tool calls render with their body expanded, toggled by
     /// `/tools`.
     ///
@@ -636,6 +644,43 @@ impl TuiState {
             .is_some_and(Item::toggle_fold)
     }
 
+    /// The selected section's index, when it still names a foldable item.
+    pub fn selected_section(&self) -> Option<usize> {
+        self.selected_section
+            .filter(|&index| self.transcript.get(index).is_some_and(Item::folds))
+    }
+
+    /// Move the selection `step` sections, negative for older. With nothing
+    /// selected, a step back selects the newest section; a step forward past
+    /// the newest gives the keys back to the prompt, and a step back from the
+    /// oldest stays on it.
+    pub fn move_section_selection(&mut self, step: isize) {
+        let sections: Vec<usize> = (0..self.transcript.len())
+            .filter(|&index| self.transcript[index].folds())
+            .collect();
+        let current = self
+            .selected_section()
+            .and_then(|index| sections.iter().position(|&section| section == index));
+        let next = match current {
+            None if step < 0 => sections.len().checked_sub(1),
+            None => None,
+            Some(position) => {
+                let target = position.saturating_add_signed(step);
+                (step < 0 || target < sections.len()).then_some(target.min(sections.len() - 1))
+            }
+        };
+        self.selected_section = next.map(|position| sections[position]);
+        self.reveal_section = self.selected_section.is_some();
+    }
+
+    /// Fold the selected section if it is unfolded, or unfold it.
+    pub fn toggle_selected_section(&mut self) {
+        if let Some(index) = self.selected_section() {
+            self.transcript[index].toggle_fold();
+            self.reveal_section = true;
+        }
+    }
+
     pub fn new(status: Status) -> Self {
         let execution_mode = status.execution_mode;
         Self {
@@ -673,6 +718,8 @@ impl TuiState {
             scroll_up: 0,
             scroll_anchor: None,
             fold_rows: FoldRows::default(),
+            selected_section: None,
+            reveal_section: false,
             // Collapsed by default: a full transcript of tool output drowns the
             // conversation. `/tools` is what makes it reachable at all.
             expand_tools: false,

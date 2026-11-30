@@ -1046,6 +1046,52 @@ fn a_click_on_a_section_unfolds_it_and_a_second_folds_it() {
 }
 
 #[test]
+fn a_selected_section_is_marked_and_scrolled_into_sight() {
+    let mut state = crate::tui::state::TuiState::new(status());
+    state.notify("the section");
+    for n in 0..30 {
+        state.transcript.push(Item::User(format!("message {n}")));
+    }
+    state.move_section_selection(-1);
+    let input = InputEditor::new();
+    let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+    terminal
+        .draw(|frame| view(&mut state, &input, frame))
+        .unwrap();
+    let rows = frame_rows(&terminal);
+    let header = rows
+        .iter()
+        .position(|row| row.contains("The section"))
+        .unwrap_or_else(|| panic!("scrolled to the selection: {rows:#?}"));
+    let buf = terminal.backend().buffer();
+    assert_eq!(
+        buf.content()[header * buf.area.width as usize].bg,
+        Color::Blue,
+        "the selected row is highlighted"
+    );
+    assert!(
+        !state.reveal_section,
+        "revealed once, then left to the user"
+    );
+}
+
+#[test]
+fn reveal_scroll_moves_only_as_far_as_the_row_needs() {
+    // A ten-row view sitting five rows up from the bottom shows rows 6-15.
+    assert_eq!(reveal_scroll(5, 10, 10), 5, "already in sight");
+    assert_eq!(
+        reveal_scroll(5, 30, 10),
+        20,
+        "above: it lands on the top row"
+    );
+    assert_eq!(
+        reveal_scroll(5, 3, 10),
+        2,
+        "below: it lands on the bottom row"
+    );
+}
+
+#[test]
 fn a_click_on_the_error_banner_does_not_reach_the_section_behind_it() {
     let mut state = crate::tui::state::TuiState::new(status());
     state

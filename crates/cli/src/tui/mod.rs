@@ -62,6 +62,7 @@ use crate::tui::picker::{
     effort_for, handle_picker_key, open_model_picker, open_model_picker_for, set_effort,
 };
 use crate::tui::prompt::{Answer, answer_for_key, answer_for_selection, grant_for};
+use crate::tui::section::handle_section_key;
 use crate::tui::session::{
     fold_journal_into, learn_session_title, open_rewind_picker, open_session_picker,
     resume_session, session_name, sessions_text,
@@ -88,6 +89,7 @@ mod mention;
 mod mouse;
 mod picker;
 mod prompt;
+mod section;
 mod session;
 mod shell;
 mod slash;
@@ -447,6 +449,9 @@ async fn drive(cx: &mut DriverCx<'_>) -> Result<(), Box<dyn Error>> {
                     }
                     if cx.state.detail.is_some() {
                         handle_detail_key(cx, &key).await?;
+                        continue;
+                    }
+                    if handle_section_key(cx.state, &key) {
                         continue;
                     }
                     if is_ctrl_g(&key) {
@@ -829,6 +834,9 @@ async fn run_turn(cx: &mut DriverCx<'_>, text: String) -> Result<bool, Box<dyn E
                         cycle_mode(cx);
                     } else if resolve_prompt(&mut pending, cx.state, &key) {
                         // The prompt owns the keys while it is open.
+                    } else if cx.state.detail.is_none() && handle_section_key(cx.state, &key) {
+                        // Folding a tool's output while the turn runs is
+                        // when the screen is busiest.
                     } else if is_escape(&key) && cx.state.detail.is_some() {
                         // Esc closes what it opened before it interrupts
                         // anything: the pager, then the completion menu or

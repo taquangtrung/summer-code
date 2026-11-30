@@ -240,8 +240,29 @@ pub fn view(state: &mut TuiState, input: &InputEditor, frame: &mut Frame) {
         // to say so. `trim: false` keeps leading indentation, which matters for
         // the code the agent is showing.
         let wrap = Wrap { trim: false };
+        // The keyboard's selected section, marked on its first row.
+        let selected_header = state
+            .selected_section()
+            .and_then(|index| owners.iter().position(|owner| *owner == Some(index)));
+        if let Some(header) = selected_header {
+            let line = std::mem::take(&mut text.lines[header]);
+            text.lines[header] = line.patch_style(theme::selected());
+        }
         fit_rules(&mut text.lines, content.width);
         anchor_scroll(state, &text, content.width);
+        if std::mem::take(&mut state.reveal_section)
+            && let Some(header) = selected_header
+        {
+            let rows_from_header = text.lines[header..]
+                .iter()
+                .map(|line| wrapped_line_rows(line, usize::from(content.width)))
+                .sum();
+            state.scroll_up = reveal_scroll(
+                state.scroll_up,
+                rows_from_header,
+                usize::from(content.height),
+            );
+        }
         // Only the lines that reach the screen are handed to ratatui, counted
         // up from the bottom. Wrapping the whole transcript every frame made
         // each streamed token cost as much as the session was long, and the
@@ -666,6 +687,20 @@ fn anchor_scroll(state: &mut TuiState, text: &Text<'_>, width: u16) {
         state.scroll_up += rows.saturating_sub(anchored_rows);
     }
     state.scroll_anchor = Some((width, rows));
+}
+
+/// The `scroll_up` that brings a row into a `height`-row view, given how many
+/// rows from the bottom of the content it is (`1` for the last), changed only
+/// when the row is out of sight: scrolled up just far enough when it is above
+/// the view, down just far enough when it is below.
+fn reveal_scroll(scroll_up: usize, rows_from_bottom: usize, height: usize) -> usize {
+    if rows_from_bottom > scroll_up + height {
+        rows_from_bottom - height
+    } else if rows_from_bottom <= scroll_up {
+        rows_from_bottom.saturating_sub(1)
+    } else {
+        scroll_up
+    }
 }
 
 /// The row that says the view has left the tail, and how to get back to it.
