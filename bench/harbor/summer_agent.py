@@ -80,7 +80,7 @@ USAGE_FIELDS = ("input", "output", "cache_read", "cache_write")
 #: Anthropic cache writes are the 5-minute rate (1.25x input), the TTL summer
 #: requests. Z.ai lists no cache-write price (storage is free for now), so a
 #: write is charged as input. A model missing here reports no cost rather than
-#: a wrong one: GLM-5.4 has no pay-per-token price yet.
+#: a wrong one.
 PRICES_PER_MTOK = {
     ("anthropic", "claude-opus-5-5"): {
         "input": 4.0,
@@ -99,6 +99,18 @@ PRICES_PER_MTOK = {
         "output": 5.0,
         "cache_write": 1.25,
         "cache_read": 0.10,
+    },
+    ("zai", "glm-5.4"): {
+        "input": 1.40,
+        "output": 4.40,
+        "cache_write": 1.40,
+        "cache_read": 0.26,
+    },
+    ("zai", "glm-5.3"): {
+        "input": 1.40,
+        "output": 4.40,
+        "cache_write": 1.40,
+        "cache_read": 0.26,
     },
     ("zai", "glm-5.3-flash"): {
         "input": 0.15,
