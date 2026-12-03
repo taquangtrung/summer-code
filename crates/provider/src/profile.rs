@@ -141,6 +141,11 @@ pub struct ProviderProfile {
     /// env-var token still works normally when one is supplied — this only
     /// changes what happens when one is not.
     pub oauth_device_flow: bool,
+    /// Whether prior turns' thinking blocks are echoed back in the request
+    /// history. Anthropic requires them on every assistant turn; Z.ai bills
+    /// every re-sent thinking block as input tokens and does not verify
+    /// thinking signatures, so its profiles set this to `false`.
+    pub resend_thinking: bool,
 }
 
 /// One selectable model in a provider's catalog.
@@ -422,6 +427,7 @@ pub const PROFILES: &[ProviderProfile] = &[
         label: "Anthropic",
         models: ANTHROPIC_MODELS,
         oauth_device_flow: false,
+        resend_thinking: true,
     },
     ProviderProfile {
         base_url: GITHUB_COPILOT_BASE_URL,
@@ -436,6 +442,7 @@ pub const PROFILES: &[ProviderProfile] = &[
         // `/login github-copilot` with no token runs the OAuth device flow
         // in `crate::copilot` instead of expecting a pasted secret.
         oauth_device_flow: true,
+        resend_thinking: true,
     },
     ProviderProfile {
         base_url: OPENAI_BASE_URL,
@@ -448,6 +455,7 @@ pub const PROFILES: &[ProviderProfile] = &[
         label: "OpenAI",
         models: OPENAI_MODELS,
         oauth_device_flow: false,
+        resend_thinking: true,
     },
     ProviderProfile {
         base_url: GEMINI_BASE_URL,
@@ -460,6 +468,7 @@ pub const PROFILES: &[ProviderProfile] = &[
         label: "Google Gemini",
         models: GEMINI_MODELS,
         oauth_device_flow: false,
+        resend_thinking: true,
     },
     ProviderProfile {
         base_url: ZAI_BASE_URL,
@@ -474,6 +483,9 @@ pub const PROFILES: &[ProviderProfile] = &[
         label: "Z.ai",
         models: ZAI_MODELS,
         oauth_device_flow: false,
+        // Z.ai bills every thinking block in request history as input tokens
+        // on every turn and does not verify thinking signatures.
+        resend_thinking: false,
     },
     ProviderProfile {
         base_url: ZAI_CN_BASE_URL,
@@ -489,6 +501,10 @@ pub const PROFILES: &[ProviderProfile] = &[
         // region-specific account and API key.
         models: ZAI_MODELS,
         oauth_device_flow: false,
+        // Same billing behavior as the international Z.ai endpoint: old
+        // thinking blocks are billed as input tokens and signatures are not
+        // verified.
+        resend_thinking: false,
     },
     ProviderProfile {
         base_url: LOCAL_BASE_URL,
@@ -503,6 +519,7 @@ pub const PROFILES: &[ProviderProfile] = &[
         // would offer models it does not have.
         models: &[],
         oauth_device_flow: false,
+        resend_thinking: true,
     },
 ];
 
@@ -889,5 +906,29 @@ mod tests {
         assert_eq!(context_window_for("glm-4.6"), Some(200_000));
         assert_eq!(context_window_for("glm-5.3"), Some(1_000_000));
         assert_eq!(context_window_for("not-a-real-model"), None);
+    }
+
+    #[test]
+    fn zai_profiles_drop_old_thinking_and_anthropic_keeps_it() {
+        let auth = || Auth::BearerToken(SecretString::new("test-token".into()));
+        assert!(!ProviderId::ZAi.profile().resend_thinking);
+        assert!(!ProviderId::ZAiCn.profile().resend_thinking);
+        assert!(ProviderId::Anthropic.profile().resend_thinking);
+
+        assert!(
+            !ProviderConfig::for_profile(ProviderId::ZAi.profile(), None, auth())
+                .unwrap()
+                .resend_thinking
+        );
+        assert!(
+            !ProviderConfig::for_profile(ProviderId::ZAiCn.profile(), None, auth())
+                .unwrap()
+                .resend_thinking
+        );
+        assert!(
+            ProviderConfig::for_profile(ProviderId::Anthropic.profile(), None, auth())
+                .unwrap()
+                .resend_thinking
+        );
     }
 }

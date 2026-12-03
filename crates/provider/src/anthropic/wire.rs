@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 
 use crate::config::{Display, ProviderConfig, Thinking};
-use crate::provider::{Role, TurnBlock, TurnRequest};
+use crate::provider::{Role, TurnBlock, TurnMessage, TurnRequest};
 
 // ========================================================================
 // Functions
@@ -49,7 +49,7 @@ pub fn body(config: &ProviderConfig, req: TurnRequest, stream: bool) -> Value {
     if !req.system.is_empty() {
         body["system"] = system(&req.system);
     }
-    body["messages"] = messages(req);
+    body["messages"] = messages(req, config.resend_thinking);
     body
 }
 
@@ -80,16 +80,31 @@ fn system(prompt: &str) -> Value {
 
 /// The window. The last content block of the last message carries the second
 /// breakpoint.
-fn messages(req: TurnRequest) -> Value {
+///
+/// When `resend_thinking` is `false`, `TurnBlock::Thinking` blocks are kept
+/// only on the last assistant message and dropped from every earlier assistant
+/// message. Keeping the latest one and stripping older ones keeps the earlier
+/// prefix identical from turn to turn, so the prompt cache still hits.
+fn messages(req: TurnRequest, resend_thinking: bool) -> Value {
+    let last_assistant = last_assistant_index(&req.messages);
+
     let mut rendered: Vec<Value> = req
         .messages
         .into_iter()
-        .map(|message| {
+        .enumerate()
+        .map(|(index, message)| {
             let role = match message.role {
                 Role::Assistant => "assistant",
                 Role::User => "user",
             };
-            let content: Vec<Value> = message.content.into_iter().map(block).collect();
+            let content: Vec<Value> = message
+                .content
+                .into_iter()
+                .filter(|item| {
+                    keep_block(item, message.role, index, last_assistant, resend_thinking)
+                })
+                .map(block)
+                .collect();
             json!({ "role": role, "content": content })
         })
         .collect();
@@ -101,6 +116,25 @@ fn messages(req: TurnRequest) -> Value {
         block["cache_control"] = json!({ "type": "ephemeral" });
     }
     json!(rendered)
+}
+
+fn last_assistant_index(messages: &[TurnMessage]) -> Option<usize> {
+    messages
+        .iter()
+        .rposition(|message| matches!(message.role, Role::Assistant))
+}
+
+fn keep_block(
+    block: &TurnBlock,
+    role: Role,
+    index: usize,
+    last_assistant: Option<usize>,
+    resend_thinking: bool,
+) -> bool {
+    resend_thinking
+        || !matches!(role, Role::Assistant)
+        || last_assistant == Some(index)
+        || !matches!(block, TurnBlock::Thinking(_))
 }
 
 fn thinking(thinking: Thinking) -> Value {
@@ -149,15 +183,31 @@ pub fn count_tokens_body(config: &ProviderConfig, req: &TurnRequest) -> Value {
     if !req.system.is_empty() {
         body["system"] = system(&req.system);
     }
+    let last_assistant = last_assistant_index(&req.messages);
     let messages: Vec<Value> = req
         .messages
         .iter()
-        .map(|message| {
+        .enumerate()
+        .map(|(index, message)| {
             let role = match message.role {
                 Role::Assistant => "assistant",
                 Role::User => "user",
             };
-            let content: Vec<Value> = message.content.iter().cloned().map(block).collect();
+            let content: Vec<Value> = message
+                .content
+                .iter()
+                .filter(|item| {
+                    keep_block(
+                        item,
+                        message.role,
+                        index,
+                        last_assistant,
+                        config.resend_thinking,
+                    )
+                })
+                .cloned()
+                .map(block)
+                .collect();
             json!({ "role": role, "content": content })
         })
         .collect();
@@ -324,6 +374,90 @@ mod tests {
         assert_eq!(block["type"], json!("thinking"));
         assert_eq!(block["signature"], json!("EqoBCkgIAx=="));
         assert_eq!(block["thinking"], json!("reasoning"));
+    }
+
+    fn two_assistant_turns_with_thinking() -> TurnRequest {
+        let mut req = request();
+        req.messages.push(TurnMessage {
+            content: vec![
+                TurnBlock::Thinking(TurnThinking {
+                    signature: "sig-1".into(),
+                    text: "first reasoning".into(),
+                }),
+                TurnBlock::Text("calling read".into()),
+                TurnBlock::ToolUse(TurnToolUse {
+                    args: json!({"path": "a.rs"}),
+                    call: CallId::new("toolu_1".into()),
+                    name: "read".into(),
+                }),
+            ],
+            role: Role::Assistant,
+        });
+        req.messages.push(TurnMessage {
+            content: vec![TurnBlock::Text("first tool output".into())],
+            role: Role::User,
+        });
+        req.messages.push(TurnMessage {
+            content: vec![
+                TurnBlock::Thinking(TurnThinking {
+                    signature: "sig-2".into(),
+                    text: "second reasoning".into(),
+                }),
+                TurnBlock::Text("calling read again".into()),
+                TurnBlock::ToolUse(TurnToolUse {
+                    args: json!({"path": "b.rs"}),
+                    call: CallId::new("toolu_2".into()),
+                    name: "read".into(),
+                }),
+            ],
+            role: Role::Assistant,
+        });
+        req.messages.push(TurnMessage {
+            content: vec![TurnBlock::Text("second tool output".into())],
+            role: Role::User,
+        });
+        req
+    }
+
+    #[test]
+    fn resend_thinking_false_strips_earlier_thinking_and_keeps_the_last_assistant() {
+        let cfg = config().with_resend_thinking(false);
+        let body = body(&cfg, two_assistant_turns_with_thinking(), true);
+
+        let first_assistant = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(first_assistant.len(), 2);
+        assert_eq!(first_assistant[0]["type"], json!("text"));
+        assert_eq!(first_assistant[0]["text"], json!("calling read"));
+        assert_eq!(first_assistant[1]["type"], json!("tool_use"));
+        assert_eq!(first_assistant[1]["id"], json!("toolu_1"));
+
+        let last_assistant = body["messages"][3]["content"].as_array().unwrap();
+        assert_eq!(last_assistant.len(), 3);
+        assert_eq!(last_assistant[0]["type"], json!("thinking"));
+        assert_eq!(last_assistant[0]["thinking"], json!("second reasoning"));
+        assert_eq!(last_assistant[0]["signature"], json!("sig-2"));
+        assert_eq!(last_assistant[1]["type"], json!("text"));
+        assert_eq!(last_assistant[1]["text"], json!("calling read again"));
+        assert_eq!(last_assistant[2]["type"], json!("tool_use"));
+        assert_eq!(last_assistant[2]["id"], json!("toolu_2"));
+    }
+
+    #[test]
+    fn resend_thinking_true_keeps_thinking_on_every_assistant_message() {
+        let cfg = config().with_resend_thinking(true);
+        let body = body(&cfg, two_assistant_turns_with_thinking(), true);
+
+        let first_assistant = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(first_assistant.len(), 3);
+        assert_eq!(first_assistant[0]["type"], json!("thinking"));
+        assert_eq!(first_assistant[0]["thinking"], json!("first reasoning"));
+        assert_eq!(first_assistant[0]["signature"], json!("sig-1"));
+
+        let last_assistant = body["messages"][3]["content"].as_array().unwrap();
+        assert_eq!(last_assistant.len(), 3);
+        assert_eq!(last_assistant[0]["type"], json!("thinking"));
+        assert_eq!(last_assistant[0]["thinking"], json!("second reasoning"));
+        assert_eq!(last_assistant[0]["signature"], json!("sig-2"));
     }
 
     #[test]

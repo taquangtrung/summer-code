@@ -90,6 +90,10 @@ pub struct ProviderConfig {
     pub max_tokens: u32,
     pub model: String,
     pub request_timeout: Duration,
+    /// Whether prior turns' thinking blocks are echoed back in the request
+    /// history. Defaults to `true`; providers that bill re-sent thinking as
+    /// input tokens without verifying signatures (Z.ai) set this to `false`.
+    pub resend_thinking: bool,
     pub thinking: Thinking,
 }
 
@@ -160,6 +164,7 @@ impl ProviderConfig {
             max_tokens: DEFAULT_MAX_TOKENS,
             model: DEFAULT_MODEL.to_string(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            resend_thinking: true,
             thinking: Thinking::Adaptive {
                 display: Display::Omitted,
             },
@@ -189,7 +194,8 @@ impl ProviderConfig {
         Ok(Self::new(auth)
             .with_base_url(profile.resolved_base_url()?)
             .with_extra_headers(profile.extra_headers)
-            .with_model(model.unwrap_or(profile.default_model)))
+            .with_model(model.unwrap_or(profile.default_model))
+            .with_resend_thinking(profile.resend_thinking))
     }
 
     /// Render thinking blocks' text. The CLI flips this on for `--show-thinking`.
@@ -215,6 +221,13 @@ impl ProviderConfig {
     /// addition to the credential.
     pub fn with_extra_headers(mut self, headers: &'static [(&'static str, &'static str)]) -> Self {
         self.extra_headers = headers;
+        self
+    }
+
+    /// Control whether older turns' thinking blocks are included in outgoing
+    /// request history.
+    pub fn with_resend_thinking(mut self, resend_thinking: bool) -> Self {
+        self.resend_thinking = resend_thinking;
         self
     }
 
@@ -284,6 +297,7 @@ impl std::fmt::Debug for ProviderConfig {
             .field("max_tokens", &self.max_tokens)
             .field("model", &self.model)
             .field("request_timeout", &self.request_timeout)
+            .field("resend_thinking", &self.resend_thinking)
             .field("thinking", &self.thinking)
             .finish()
     }
