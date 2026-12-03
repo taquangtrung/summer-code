@@ -74,6 +74,13 @@ def write_job(path, results, kwargs=None):
             summer_error("model output was truncated: raise max_tokens"),
             report.TRUNCATED,
         ),
+        # The provider could not answer once retries were spent, which says
+        # nothing about the model's ability to do the task.
+        (
+            trial_result(reward=0.0),
+            summer_error("transport: error sending request for url (https://api.z.ai)"),
+            report.PROVIDER,
+        ),
     ],
     ids=[
         "solved",
@@ -83,6 +90,7 @@ def write_job(path, results, kwargs=None):
         "infra",
         "rate",
         "trunc",
+        "provider",
     ],
 )
 def test_classify_names_each_outcome(result, summer, expected):

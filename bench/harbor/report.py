@@ -41,6 +41,12 @@ SUMMER_RESULT = Path("agent") / "summer.json"
 RATE_LIMITED_MARK = "rate limited"
 TRUNCATED_MARK = "truncated"
 
+#: How summer's error text starts when a turn ended because the provider could
+#: not answer once its retries were spent: a dropped or cut connection, or a
+#: server error. Prefixes, since the text is the error's kind and then its
+#: message, and a message can name anything.
+PROVIDER_FAILURE_PREFIXES = ("transport:", "server:", "overloaded:")
+
 #: The outcome classes, in the order the report prints them. A trial is
 #: ``solved`` on its reward alone, whatever else went wrong around it.
 SOLVED = "solved"
@@ -48,8 +54,9 @@ FAILED = "failed"
 TIMEOUT = "timeout"
 RATE_LIMITED = "rate limited"
 TRUNCATED = "truncated"
+PROVIDER = "provider"
 INFRA = "infra"
-FAILURE_CLASSES = (FAILED, TIMEOUT, RATE_LIMITED, TRUNCATED, INFRA)
+FAILURE_CLASSES = (FAILED, TIMEOUT, RATE_LIMITED, TRUNCATED, PROVIDER, INFRA)
 
 #: The normal quantile for a two-sided 95% interval.
 WILSON_Z = 1.96
@@ -205,6 +212,8 @@ def classify(result: dict, summer: dict | None) -> str:
             return RATE_LIMITED
         if TRUNCATED_MARK in text:
             return TRUNCATED
+        if text.startswith(PROVIDER_FAILURE_PREFIXES):
+            return PROVIDER
     exception = (result.get("exception_info") or {}).get("exception_type")
     if exception == TIMEOUT_EXCEPTION:
         return TIMEOUT
@@ -248,7 +257,7 @@ def render_report(jobs: list[Job]) -> str:
     costs = [[job.name, *cost_cells(job)] for job in jobs]
     arm_headers = ["#", "job", "agent", "model", "effort", "advisor"]
     outcome_headers = ["job", "solved", "pass", "95% CI"]
-    outcome_headers += ["fail", "timeout", "ratelim", "trunc", "infra"]
+    outcome_headers += ["fail", "timeout", "ratelim", "trunc", "provider", "infra"]
     cost_headers = ["job", "out tok/trial", "cost", "$/solved", "advisor $"]
     task_headers, task_rows = task_table(jobs)
     sections = [
