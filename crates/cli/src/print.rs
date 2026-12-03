@@ -441,5 +441,7 @@ mod tests {
     #[test]
     fn a_limit_stop_names_which_limit() {
         assert_eq!(describe(&Stop::HitLimit(LimitKind::Tokens)), "limit:tokens");
+        assert_eq!(describe(&Stop::HitLimit(LimitKind::Time)), "limit:time");
+        assert_eq!(exit_code(&Stop::HitLimit(LimitKind::Time)), ExitCode::Limit);
     }
 }

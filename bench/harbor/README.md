@@ -48,6 +48,7 @@ The adapter takes options through `HARBOR_ARGS="--ak name=value"`:
 | --- | --- | --- |
 | `max_turns` | `200` | Model round-trips the turn may take |
 | `max_tool_calls` | `100` | Tool calls one round-trip may make |
+| `time_limit` | task timeout minus `60`s | Wall-clock seconds one turn may take; defaults to `[agent] timeout_sec` from `task.toml` minus 60 seconds, or no limit if missing |
 | `effort` | unset | Reasoning effort, `low` to `max`; unset leaves the model's own default |
 | `advisor` | unset | `provider/model` for the `advise` tool, such as `zai/glm-5.4`. Its tokens are journaled as `advised` records and priced apart: `cost_usd` is the sum, and the trial's metadata splits `executor_cost_usd` from `advisor_cost_usd`. The advisor's key must reach the container, which the adapter does only for the executor's provider |
 | `show_thinking` | `false` | Record summarized thinking text in the session journals, so a run's reasoning can be read afterwards |

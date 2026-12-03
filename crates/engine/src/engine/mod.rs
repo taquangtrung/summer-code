@@ -45,7 +45,7 @@ use std::io;
 use std::io::{BufReader, Read};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use std::sync::mpsc::Receiver;
@@ -189,6 +189,15 @@ const STUCK_PROMPT: &str = "Your last several attempts have each ended in a fail
      variation, call `advise` with what you are stuck on: the failure you cannot explain and \
      what you have already ruled out.";
 
+/// What the model is told once half of [`Limits::time_limit`] has passed.
+const TIME_HALF_PROMPT: &str = "Time check: {left} of this task's {total} are left. Prioritize having \
+     a working version of what the task asks for in place over further exploration.";
+
+/// What the model is told once 80% of [`Limits::time_limit`] has passed.
+const TIME_URGENT_PROMPT: &str = "Time check: only {left} of {total} are left. Stop exploring. Make sure \
+     what the task asks for exists and works now, verify it once, and finish. \
+     Work still in progress when time runs out is lost.";
+
 /// The longest a generated session title may be, in words. Short enough that a
 /// `/resume` picker row stays one line beside the id and the age.
 const TITLE_MAX_WORDS: u8 = 6;
@@ -286,6 +295,10 @@ pub struct Engine {
     /// How many times this turn has been asked to continue after hitting
     /// `max_tokens`. See [`MAX_TRUNCATION_RETRIES`].
     truncation_retries: u32,
+    /// Wall-clock source for [`Limits::time_limit`]. Defaults to
+    /// [`Instant::now`]; tests inject a controlled clock via
+    /// [`EngineBuilder::clock`].
+    clock: Box<dyn Fn() -> Instant + Send + Sync>,
 }
 
 /// One finished sub-session, reported by whatever ran it.
@@ -821,6 +834,10 @@ impl Engine {
         self.failing_rounds = 0;
         self.stuck_nudges = 0;
 
+        let started_at = self.limits.time_limit.map(|_| (self.clock)());
+        let mut time_half_sent = false;
+        let mut time_urgent_sent = false;
+
         let mut turns = 0u32;
         let mut tool_calls = 0u32;
         let mut last_usage = Usage::zero();
@@ -847,7 +864,7 @@ impl Engine {
                     last_text,
                 ));
             }
-            if let Some(kind) = self.exceeded_limit(turns) {
+            if let Some(kind) = self.exceeded_limit(turns, started_at) {
                 return Ok(self.stop(
                     Stop::HitLimit(kind),
                     last_usage,
@@ -1053,6 +1070,7 @@ impl Engine {
                 tool_calls += batch.len() as u32;
             }
             self.nudge_if_stuck(failed)?;
+            self.nudge_if_low_on_time(started_at, &mut time_half_sent, &mut time_urgent_sent)?;
         }
     }
 
@@ -1061,13 +1079,19 @@ impl Engine {
     // --------------------------------------------------------------------
 
     /// Which ceiling, if any, is already breached. Tokens are read from the
-    /// previous turn's spend; turns is this call's own count.
-    fn exceeded_limit(&self, turns: u32) -> Option<LimitKind> {
+    /// previous turn's spend; turns is this call's own count; time is the wall
+    /// clock elapsed since this turn started.
+    fn exceeded_limit(&self, turns: u32, started_at: Option<Instant>) -> Option<LimitKind> {
         if turns > self.limits.max_turns {
             return Some(LimitKind::Turns);
         }
         if self.spend.tokens() > self.limits.max_tokens {
             return Some(LimitKind::Tokens);
+        }
+        if let (Some(limit), Some(started)) = (self.limits.time_limit, started_at)
+            && (self.clock)().saturating_duration_since(started) >= limit
+        {
+            return Some(LimitKind::Time);
         }
         None
     }
@@ -1380,6 +1404,50 @@ impl Engine {
         Ok(())
     }
 
+    /// Tell the model when half or 80% of [`Limits::time_limit`] has passed,
+    /// each at most once per turn.
+    ///
+    /// Journaled as a `UserMessage` like [`nudge_if_stuck`](Self::nudge_if_stuck),
+    /// so a resume rebuilds the same conversation. Once the full limit has
+    /// passed, nothing is appended because the next loop check stops the turn
+    /// before another model round runs.
+    fn nudge_if_low_on_time(
+        &mut self,
+        started_at: Option<Instant>,
+        half_sent: &mut bool,
+        urgent_sent: &mut bool,
+    ) -> Result<(), EngineError> {
+        let (Some(limit), Some(started)) = (self.limits.time_limit, started_at) else {
+            return Ok(());
+        };
+        let elapsed = (self.clock)().saturating_duration_since(started);
+        let Some(left) = limit.checked_sub(elapsed) else {
+            return Ok(());
+        };
+        if left.is_zero() {
+            return Ok(());
+        }
+        // Integer ratios keep threshold comparisons exact: 80% is 4/5 and 50% is 1/2.
+        let template = if !*urgent_sent && elapsed.as_nanos() * 5 >= limit.as_nanos() * 4 {
+            *half_sent = true;
+            *urgent_sent = true;
+            TIME_URGENT_PROMPT
+        } else if !*half_sent && elapsed.as_nanos() * 2 >= limit.as_nanos() {
+            *half_sent = true;
+            TIME_HALF_PROMPT
+        } else {
+            return Ok(());
+        };
+        let note = format_time_note(template, left, limit);
+        self.record(RecordKind::UserMessage { text: note.clone() })?;
+        let id = self.head.expect("head set by record");
+        self.history.push(HistoryEntry {
+            entry: Entry::User(note),
+            ids: vec![id],
+        });
+        Ok(())
+    }
+
     /// Refuse any edit in the batch that skipped the skill its path requires.
     ///
     /// After the hooks and only where they let a call through, so a hook's
@@ -1671,6 +1739,38 @@ impl Engine {
 // ========================================================================
 // Functions
 // ========================================================================
+
+/// Fill `{left}` and `{total}` in a time-check template.
+fn format_time_note(template: &str, left: Duration, total: Duration) -> String {
+    template
+        .replace("{left}", &format_duration(left))
+        .replace("{total}", &format_duration(total))
+}
+
+/// Format a duration as whole minutes (`"12 minutes"`), or seconds when under
+/// one minute.
+fn format_duration(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    if secs >= 60 {
+        let mins = secs / 60;
+        if mins == 1 {
+            "1 minute".to_string()
+        } else {
+            format!("{mins} minutes")
+        }
+    } else {
+        let secs = if secs == 0 && !duration.is_zero() {
+            1
+        } else {
+            secs
+        };
+        if secs == 1 {
+            "1 second".to_string()
+        } else {
+            format!("{secs} seconds")
+        }
+    }
+}
 
 /// Two usages added field by field, saturating rather than wrapping.
 fn sum_usage(total: Usage, round: Usage) -> Usage {

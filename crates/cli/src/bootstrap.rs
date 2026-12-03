@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::channel;
+use std::time::Duration;
 
 use engine::{BrokerBuilder, Limits, Prompter, SnapshotSink, Snapshots};
 use provider::{Display, Effort, ProviderConfig, ProviderId, UnknownProviderId};
@@ -19,7 +20,7 @@ use tools::SkillRegistry;
 use crate::advisor::resolve_advisor;
 use crate::assemble::EngineParts;
 use crate::console::{self, Console};
-use crate::flags::{Args, EFFORT_FLAG, MAX_TOOL_CALLS_FLAG, MAX_TURNS_FLAG};
+use crate::flags::{Args, EFFORT_FLAG, MAX_TOOL_CALLS_FLAG, MAX_TURNS_FLAG, TIME_LIMIT_FLAG};
 use crate::mode::{self, ExecutionMode, Mode};
 use crate::permission::TerminalPrompter;
 use crate::read_only_gate::ReadOnlyGate;
@@ -284,7 +285,8 @@ fn resolve_mode(args: &Args, config: &config::Config) -> Result<Mode, Box<dyn Er
     }
 }
 
-/// The default limits, with `--max-turns` and `--max-tool-calls` applied.
+/// The default limits, with `--max-turns`, `--max-tool-calls`, and
+/// `--time-limit` applied.
 fn resolve_limits(args: &Args) -> Result<Limits, Box<dyn Error>> {
     let mut limits = Limits::defaults();
     if let Some(value) = &args.max_turns {
@@ -292,6 +294,12 @@ fn resolve_limits(args: &Args) -> Result<Limits, Box<dyn Error>> {
     }
     if let Some(value) = &args.max_tool_calls {
         limits.max_tool_calls = positive(MAX_TOOL_CALLS_FLAG, value)?;
+    }
+    if let Some(value) = &args.time_limit {
+        limits.time_limit = Some(Duration::from_secs(u64::from(positive(
+            TIME_LIMIT_FLAG,
+            value,
+        )?)));
     }
     Ok(limits)
 }
@@ -453,6 +461,24 @@ mod tests {
         for bad in ["0", "-3", "many", ""] {
             let error = positive(MAX_TURNS_FLAG, bad).unwrap_err().to_string();
             assert!(error.contains(MAX_TURNS_FLAG), "{error}");
+        }
+    }
+
+    #[test]
+    fn time_limit_parses_seconds_and_rejects_zero() {
+        let mut args = Args {
+            time_limit: Some("900".to_string()),
+            ..Args::default()
+        };
+        assert_eq!(
+            resolve_limits(&args).unwrap().time_limit,
+            Some(Duration::from_secs(900))
+        );
+
+        for bad in ["0", "-5", "soon", ""] {
+            args.time_limit = Some(bad.to_string());
+            let error = resolve_limits(&args).unwrap_err().to_string();
+            assert!(error.contains(TIME_LIMIT_FLAG), "{error}");
         }
     }
 }

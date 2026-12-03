@@ -17,6 +17,7 @@ use std::io::{BufReader, Read};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
+use std::time::Instant;
 
 use journal::{Journal, JournalSink, RecordId, RecordKind, SessionId, read_records};
 use provider::Provider;
@@ -41,6 +42,8 @@ use crate::ui_event::Observer;
 pub struct EngineBuilder {
     advised: Receiver<AdvisedRun>,
     broker: Arc<Broker>,
+    /// Wall-clock source for [`Limits::time_limit`]. Defaults to [`Instant::now`].
+    clock: Box<dyn Fn() -> Instant + Send + Sync>,
     /// A context manager a caller chose, or `None` to size one to the model.
     context: Option<ContextManager>,
     cwd: PathBuf,
@@ -97,6 +100,7 @@ impl EngineBuilder {
         Self {
             advised,
             broker,
+            clock: Box::new(Instant::now),
             context: None,
             cwd,
             delegated,
@@ -118,6 +122,14 @@ impl EngineBuilder {
 
     pub fn limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// Override the wall-clock source used by [`Limits::time_limit`]. Defaults
+    /// to [`Instant::now`]; tests pass a controlled clock to exercise the
+    /// thresholds without sleeping.
+    pub fn clock(mut self, clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        self.clock = Box::new(clock);
         self
     }
 
@@ -305,6 +317,7 @@ impl EngineBuilder {
         Engine {
             advised: self.advised,
             broker: self.broker,
+            clock: self.clock,
             context,
             context_pinned,
             cwd: Arc::from(self.cwd.as_path()),

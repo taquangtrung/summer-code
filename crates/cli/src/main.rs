@@ -63,7 +63,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // same reason.
     let args: Vec<String> = std::env::args().collect();
     let flags = match resolve_request(&args) {
-        Ok(Requested::Run(flags)) => flags,
+        Ok(Requested::Run(flags)) => *flags,
         Ok(Requested::Help) => {
             println!("{}", usage_text());
             return Ok(());

@@ -69,6 +69,9 @@ pub(crate) const MAX_TURNS_FLAG: &str = "--max-turns";
 /// Raises or lowers how many tool calls one model round-trip may make.
 pub(crate) const MAX_TOOL_CALLS_FLAG: &str = "--max-tool-calls";
 
+/// Caps the wall-clock seconds one turn may take before stopping with a limit.
+pub(crate) const TIME_LIMIT_FLAG: &str = "--time-limit";
+
 /// How much the session may do without asking: `plan`, `ask`, `default`, or
 /// `full`. See [`crate::mode`]; an unrecognized value refuses to start, the
 /// same way `--provider` does, because a mode misread as the default is the
@@ -113,6 +116,7 @@ const VALUE_FLAGS: &[&str] = &[
     MODE_FLAG,
     MODEL_FLAG,
     PROVIDER_FLAG,
+    TIME_LIMIT_FLAG,
 ];
 
 // ========================================================================
@@ -137,6 +141,7 @@ pub(crate) struct Args {
     pub(crate) plain: bool,
     pub(crate) provider: Option<String>,
     pub(crate) show_thinking: bool,
+    pub(crate) time_limit: Option<String>,
 }
 
 /// What the command line asked for, resolved before anything else is read.
@@ -145,7 +150,7 @@ pub(crate) enum Requested {
     /// Print the usage text; the caller exits successfully.
     Help,
     /// Start a session, interactive or headless as the flags say.
-    Run(Args),
+    Run(Box<Args>),
     /// Print the version; the caller exits successfully.
     Version,
 }
@@ -190,6 +195,7 @@ pub(crate) fn resolve_request(args: &[String]) -> Result<Requested, String> {
                 MODE_FLAG => parsed.mode = Some(value),
                 MODEL_FLAG => parsed.model = Some(value),
                 PROVIDER_FLAG => parsed.provider = Some(value),
+                TIME_LIMIT_FLAG => parsed.time_limit = Some(value),
                 _ => {}
             }
             at += 2;
@@ -207,7 +213,7 @@ pub(crate) fn resolve_request(args: &[String]) -> Result<Requested, String> {
             ));
         }
     }
-    Ok(Requested::Run(parsed))
+    Ok(Requested::Run(Box::new(parsed)))
 }
 
 /// The usage text, spelled from the flag constants so the wording cannot drift
@@ -239,6 +245,10 @@ pub(crate) fn usage_text() -> String {
         usage_line(
             &format!("{MAX_TOOL_CALLS_FLAG} <n>"),
             "tool calls one round-trip may make",
+        ),
+        usage_line(
+            &format!("{TIME_LIMIT_FLAG} <seconds>"),
+            "wall-clock seconds one turn may take",
         ),
         String::new(),
         "Model:".to_string(),
@@ -377,5 +387,14 @@ mod tests {
         for flag in PRESENCE_FLAGS.iter().chain(VALUE_FLAGS) {
             assert!(text.contains(flag), "usage text is missing {flag}");
         }
+    }
+
+    #[test]
+    fn time_limit_flag_takes_its_seconds_value() {
+        let Ok(Requested::Run(parsed)) = resolve_request(&args(&["summer", "--time-limit", "900"]))
+        else {
+            panic!("--time-limit with a value should parse");
+        };
+        assert_eq!(parsed.time_limit.as_deref(), Some("900"));
     }
 }

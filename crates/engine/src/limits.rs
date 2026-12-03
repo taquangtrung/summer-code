@@ -5,6 +5,8 @@
 //! the same edit, re-reads the same file, and loops until someone notices.
 //! Overnight, that is a lot of wasted tokens for zero work.
 
+use std::time::Duration;
+
 use journal::Usage;
 use serde::{Deserialize, Serialize};
 
@@ -24,11 +26,15 @@ pub struct Limits {
     pub max_tool_calls: u32,
     /// Max model round-trips per `Engine::turn` call.
     pub max_turns: u32,
+    /// Wall-clock budget of one `Engine::turn` call, counted from the turn's
+    /// start. `None` means no time limit.
+    pub time_limit: Option<Duration>,
 }
 
 /// Which ceiling was hit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LimitKind {
+    Time,
     Tokens,
     ToolCalls,
     Turns,
@@ -62,6 +68,7 @@ impl Limits {
             max_tokens: 2_000_000,
             max_tool_calls: 30,
             max_turns: 40,
+            time_limit: None,
         }
     }
 }

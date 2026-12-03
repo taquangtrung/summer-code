@@ -10,6 +10,7 @@ file for how to build the binary and run a dataset.
 import json
 import shlex
 import tempfile
+import tomllib
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Annotated, override
@@ -66,6 +67,12 @@ SESSIONS_DIR = "sessions"
 #: killed every process whose command line mentioned `vm.js`, the task's own
 #: emulator, and so killed summer mid-call with no result written.
 INSTRUCTION_FILE = "instruction.md"
+
+#: The task metadata file Harbor puts beside the environment directory, and
+#: the margin subtracted from its ``[agent] timeout_sec`` so summer stops and
+#: writes its result before Harbor kills the container.
+TASK_TOML = "task.toml"
+TIME_LIMIT_MARGIN_SEC = 60
 
 #: The journal record a model round writes, and the token counts it carries.
 MODEL_TURN = "model_turn"
@@ -147,6 +154,13 @@ class SummerOptions(InstalledAgentOptions):
     )
     max_tool_calls: Annotated[int, Cli("--max-tool-calls")] = Field(
         default=100, description="Tool calls one round-trip may make."
+    )
+    time_limit: Annotated[int | None, Cli("--time-limit")] = Field(
+        default=None,
+        description=(
+            "Wall-clock seconds the turn may take. Unset defaults to the "
+            "task's [agent] timeout_sec minus 60 seconds, when task.toml has one."
+        ),
     )
     effort: Annotated[str | None, Cli("--effort")] = Field(
         default=None,
@@ -251,7 +265,7 @@ class Summer(BaseInstalledAgent):
             f"{REMOTE_BINARY} --print < {prompt} "
             f"--output-format json --mode full "
             f"--provider {shlex.quote(provider)} --model {shlex.quote(model)} "
-            f"{self.build_cli_flags()} "
+            f"{self._cli_flags(environment)} "
             f"> {logs / RESULT_FILE} 2> {logs / STDERR_FILE}; true"
         )
         await self.exec_as_agent(environment, command=command, env=env)
@@ -298,6 +312,15 @@ class Summer(BaseInstalledAgent):
             }
         if metadata:
             context.metadata = metadata
+
+    def _cli_flags(self, environment: BaseEnvironment) -> str:
+        """CLI flags for ``summer``, filling ``--time-limit`` from the task when unset."""
+        flags = self.build_cli_flags()
+        if self.options.time_limit is None:
+            budget = _task_time_limit(environment)
+            if budget is not None:
+                flags = f"{flags} --time-limit {budget}".strip()
+        return flags
 
     def _connection(self) -> tuple[str, str, dict[str, str]]:
         """Summer's provider and model, and the environment carrying its key.
@@ -374,6 +397,32 @@ class Summer(BaseInstalledAgent):
 # ========================================================================
 # Functions
 # ========================================================================
+
+
+def _task_time_limit(environment: BaseEnvironment) -> int | None:
+    """Wall-clock budget from the task's ``task.toml`` minus a safety margin.
+
+    Returns ``None`` when the file, ``[agent]`` section, or ``timeout_sec`` is
+    missing, or when the timeout is no longer than ``TIME_LIMIT_MARGIN_SEC``.
+    """
+    env_dir = getattr(environment, "environment_dir", None)
+    if env_dir is None:
+        return None
+    path = Path(env_dir).parent / TASK_TOML
+    if not path.is_file():
+        return None
+    try:
+        data = tomllib.loads(path.read_text())
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    agent = data.get("agent")
+    if not isinstance(agent, dict):
+        return None
+    timeout = agent.get("timeout_sec")
+    if isinstance(timeout, bool) or not isinstance(timeout, int | float):
+        return None
+    budget = int(timeout) - TIME_LIMIT_MARGIN_SEC
+    return budget if budget > 0 else None
 
 
 def _add_usage(totals: dict[str, int], record: dict) -> None:
