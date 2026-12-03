@@ -9,6 +9,8 @@
 //! providers active at once cannot tell which provider a shared name was meant
 //! for, so each profile here gets names of its own.
 
+use std::time::Duration;
+
 use reqwest::Url;
 use secrecy::SecretString;
 
@@ -34,6 +36,16 @@ const MODEL_GLM_5_3: &str = "glm-5.3";
 const MODEL_GLM_5_3_FLASH: &str = "glm-5.3-flash";
 const MODEL_GLM_5_3_FLASHX: &str = "glm-5.3-flashx";
 const MODEL_GLM_5_4: &str = "glm-5.4";
+
+/// Z.ai buffers the entire response when tools are offered (no bytes at all
+/// until generation finishes; measured 89s to first byte on a probe), and its
+/// gateway cuts requests after about 600s. At GLM-5.4's ~56 output tokens/s,
+/// 24,000 tokens finishes in about 7 minutes, inside the gateway's cut.
+const ZAI_MAX_TOKENS: u32 = 24_000;
+
+/// Z.ai sends no SSE bytes while generating a tool-offering turn, so silence
+/// for several minutes is normal there rather than a dead connection.
+const ZAI_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
 const ZAI_BASE_URL: &str = "https://api.z.ai/api/anthropic";
 
@@ -135,6 +147,9 @@ pub struct ProviderProfile {
     /// checks none. `None` means a credential is required.
     pub keyless_token: Option<&'static str>,
     pub label: &'static str,
+    /// Per-provider override for [`crate::DEFAULT_MAX_TOKENS`]. `None` keeps
+    /// the default.
+    pub max_tokens: Option<u32>,
     pub models: &'static [ModelInfo],
     /// Whether `/login <id>` with no token starts an interactive OAuth
     /// device-code flow instead of showing the usage error. A stored or
@@ -146,6 +161,9 @@ pub struct ProviderProfile {
     /// every re-sent thinking block as input tokens and does not verify
     /// thinking signatures, so its profiles set this to `false`.
     pub resend_thinking: bool,
+    /// Per-provider override for `ANTHROPIC_STREAM_IDLE_TIMEOUT`. `None` keeps
+    /// the default.
+    pub stream_idle_timeout: Option<Duration>,
 }
 
 /// One selectable model in a provider's catalog.
@@ -425,9 +443,11 @@ pub const PROFILES: &[ProviderProfile] = &[
         id: ProviderId::Anthropic,
         keyless_token: None,
         label: "Anthropic",
+        max_tokens: None,
         models: ANTHROPIC_MODELS,
         oauth_device_flow: false,
         resend_thinking: true,
+        stream_idle_timeout: None,
     },
     ProviderProfile {
         base_url: GITHUB_COPILOT_BASE_URL,
@@ -438,11 +458,13 @@ pub const PROFILES: &[ProviderProfile] = &[
         id: ProviderId::GithubCopilot,
         keyless_token: None,
         label: "GitHub Copilot",
+        max_tokens: None,
         models: GITHUB_COPILOT_MODELS,
         // `/login github-copilot` with no token runs the OAuth device flow
         // in `crate::copilot` instead of expecting a pasted secret.
         oauth_device_flow: true,
         resend_thinking: true,
+        stream_idle_timeout: None,
     },
     ProviderProfile {
         base_url: OPENAI_BASE_URL,
@@ -453,9 +475,11 @@ pub const PROFILES: &[ProviderProfile] = &[
         id: ProviderId::OpenAi,
         keyless_token: None,
         label: "OpenAI",
+        max_tokens: None,
         models: OPENAI_MODELS,
         oauth_device_flow: false,
         resend_thinking: true,
+        stream_idle_timeout: None,
     },
     ProviderProfile {
         base_url: GEMINI_BASE_URL,
@@ -466,9 +490,11 @@ pub const PROFILES: &[ProviderProfile] = &[
         id: ProviderId::Gemini,
         keyless_token: None,
         label: "Google Gemini",
+        max_tokens: None,
         models: GEMINI_MODELS,
         oauth_device_flow: false,
         resend_thinking: true,
+        stream_idle_timeout: None,
     },
     ProviderProfile {
         base_url: ZAI_BASE_URL,
@@ -481,11 +507,18 @@ pub const PROFILES: &[ProviderProfile] = &[
         id: ProviderId::ZAi,
         keyless_token: None,
         label: "Z.ai",
+        // Measured against api.z.ai/api/anthropic with tools offered: no bytes
+        // arrive until generation finishes (89s first byte on a probe), and the
+        // gateway cuts requests after ~600s. At GLM-5.4's ~56 tok/s, 24k tokens
+        // finishes in ~7m, inside the gateway cut, while 600s idle timeout stops
+        // the client cutting a turn that is still generating.
+        max_tokens: Some(ZAI_MAX_TOKENS),
         models: ZAI_MODELS,
         oauth_device_flow: false,
         // Z.ai bills every thinking block in request history as input tokens
         // on every turn and does not verify thinking signatures.
         resend_thinking: false,
+        stream_idle_timeout: Some(ZAI_STREAM_IDLE_TIMEOUT),
     },
     ProviderProfile {
         base_url: ZAI_CN_BASE_URL,
@@ -496,6 +529,10 @@ pub const PROFILES: &[ProviderProfile] = &[
         id: ProviderId::ZAiCn,
         keyless_token: None,
         label: "Z.ai (China)",
+        // Same buffered-response gateway behavior as the international Z.ai
+        // endpoint above: cap output inside the ~600s gateway cut and allow
+        // silence while a tool-offering turn generates.
+        max_tokens: Some(ZAI_MAX_TOKENS),
         // Same GLM catalog as the international account: bigmodel.cn serves
         // the same models under the same Coding Plan, just to a separate
         // region-specific account and API key.
@@ -505,6 +542,7 @@ pub const PROFILES: &[ProviderProfile] = &[
         // thinking blocks are billed as input tokens and signatures are not
         // verified.
         resend_thinking: false,
+        stream_idle_timeout: Some(ZAI_STREAM_IDLE_TIMEOUT),
     },
     ProviderProfile {
         base_url: LOCAL_BASE_URL,
@@ -515,11 +553,13 @@ pub const PROFILES: &[ProviderProfile] = &[
         id: ProviderId::Local,
         keyless_token: Some(LOCAL_NO_KEY),
         label: "Local (OpenAI-compatible)",
+        max_tokens: None,
         // No catalog: the server decides what it serves, and a guessed list
         // would offer models it does not have.
         models: &[],
         oauth_device_flow: false,
         resend_thinking: true,
+        stream_idle_timeout: None,
     },
 ];
 
@@ -930,5 +970,38 @@ mod tests {
                 .unwrap()
                 .resend_thinking
         );
+    }
+
+    #[test]
+    fn zai_profiles_override_max_tokens_and_stream_idle_timeout_and_anthropic_uses_defaults() {
+        use crate::config::{ANTHROPIC_STREAM_IDLE_TIMEOUT, DEFAULT_MAX_TOKENS};
+
+        for id in [ProviderId::ZAi, ProviderId::ZAiCn] {
+            let profile = id.profile();
+            assert_eq!(profile.max_tokens, Some(24_000));
+            assert_eq!(profile.stream_idle_timeout, Some(Duration::from_secs(600)));
+
+            let config = ProviderConfig::for_profile(
+                profile,
+                None,
+                Auth::ApiKey(SecretString::new("test-key".into())),
+            )
+            .expect("Z.ai profile resolves");
+            assert_eq!(config.max_tokens, 24_000);
+            assert_eq!(config.stream_idle_timeout, Duration::from_secs(600));
+        }
+
+        let anthropic = ProviderId::Anthropic.profile();
+        assert_eq!(anthropic.max_tokens, None);
+        assert_eq!(anthropic.stream_idle_timeout, None);
+
+        let config = ProviderConfig::for_profile(
+            anthropic,
+            None,
+            Auth::ApiKey(SecretString::new("test-key".into())),
+        )
+        .expect("Anthropic profile resolves");
+        assert_eq!(config.max_tokens, DEFAULT_MAX_TOKENS);
+        assert_eq!(config.stream_idle_timeout, ANTHROPIC_STREAM_IDLE_TIMEOUT);
     }
 }

@@ -94,6 +94,10 @@ pub struct ProviderConfig {
     /// history. Defaults to `true`; providers that bill re-sent thinking as
     /// input tokens without verifying signatures (Z.ai) set this to `false`.
     pub resend_thinking: bool,
+    /// Maximum gap between bytes on a streaming turn before the connection is
+    /// treated as dead. Defaults to `ANTHROPIC_STREAM_IDLE_TIMEOUT`; profiles
+    /// whose gateway buffers tool-offering responses raise it.
+    pub stream_idle_timeout: Duration,
     pub thinking: Thinking,
 }
 
@@ -165,6 +169,7 @@ impl ProviderConfig {
             model: DEFAULT_MODEL.to_string(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             resend_thinking: true,
+            stream_idle_timeout: ANTHROPIC_STREAM_IDLE_TIMEOUT,
             thinking: Thinking::Adaptive {
                 display: Display::Omitted,
             },
@@ -191,11 +196,17 @@ impl ProviderConfig {
         model: Option<&str>,
         auth: Auth,
     ) -> Result<Self, BadBaseUrl> {
-        Ok(Self::new(auth)
+        let mut config = Self::new(auth)
             .with_base_url(profile.resolved_base_url()?)
             .with_extra_headers(profile.extra_headers)
-            .with_model(model.unwrap_or(profile.default_model))
-            .with_resend_thinking(profile.resend_thinking))
+            .with_resend_thinking(profile.resend_thinking);
+        if let Some(max_tokens) = profile.max_tokens {
+            config = config.with_max_tokens(max_tokens);
+        }
+        if let Some(stream_idle_timeout) = profile.stream_idle_timeout {
+            config = config.with_stream_idle_timeout(stream_idle_timeout);
+        }
+        Ok(config.with_model(model.unwrap_or(profile.default_model)))
     }
 
     /// Render thinking blocks' text. The CLI flips this on for `--show-thinking`.
@@ -208,6 +219,18 @@ impl ProviderConfig {
 
     pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
         self.max_tokens = max_tokens;
+        // Anthropic rejects a request whose thinking budget is not strictly
+        // below `max_tokens`, so clamp any active budget when the cap drops.
+        if let Thinking::Budget { tokens } = &mut self.thinking {
+            *tokens = clamped_thinking_budget(*tokens, self.max_tokens);
+        }
+        self
+    }
+
+    /// Override the maximum gap between bytes on a streaming turn before the
+    /// connection is treated as dead.
+    pub fn with_stream_idle_timeout(mut self, stream_idle_timeout: Duration) -> Self {
+        self.stream_idle_timeout = stream_idle_timeout;
         self
     }
 
@@ -239,8 +262,10 @@ impl ProviderConfig {
         self.model = model.into();
         let budgeted = crate::profile::takes_thinking_budget(&self.model);
         self.thinking = match self.thinking {
+            // Clamp strictly below `max_tokens` so a lowered output cap never
+            // leaves a budgeted model with `budget_tokens >= max_tokens`.
             _ if budgeted => Thinking::Budget {
-                tokens: THINKING_BUDGET_TOKENS,
+                tokens: clamped_thinking_budget(THINKING_BUDGET_TOKENS, self.max_tokens),
             },
             // Moving off a budgeted model goes back to the default; any other
             // setting (a display choice, thinking off) was the caller's.
@@ -298,9 +323,15 @@ impl std::fmt::Debug for ProviderConfig {
             .field("model", &self.model)
             .field("request_timeout", &self.request_timeout)
             .field("resend_thinking", &self.resend_thinking)
+            .field("stream_idle_timeout", &self.stream_idle_timeout)
             .field("thinking", &self.thinking)
             .finish()
     }
+}
+
+/// Clamp a fixed thinking budget strictly below `max_tokens`.
+fn clamped_thinking_budget(budget: u32, max_tokens: u32) -> u32 {
+    budget.min(max_tokens.saturating_sub(1))
 }
 
 // ========================================================================
@@ -479,5 +510,46 @@ mod tests {
         assert_eq!(Effort::parse("xhigh"), Some(Effort::Xhigh));
         assert_eq!(Effort::parse(" max "), Some(Effort::Max));
         assert_eq!(Effort::parse("turbo"), None);
+    }
+
+    #[test]
+    fn thinking_budget_stays_below_max_tokens_for_every_profile_model() {
+        for profile in crate::profile::PROFILES {
+            for model in profile.models {
+                let config = ProviderConfig::for_profile(
+                    profile,
+                    Some(model.name),
+                    Auth::ApiKey(SecretString::new("test-key".into())),
+                )
+                .expect("profile resolves");
+                if let Thinking::Budget { tokens } = config.thinking {
+                    assert!(
+                        tokens < config.max_tokens,
+                        "{} / {} has thinking budget {} >= max_tokens {}",
+                        profile.id.as_str(),
+                        model.name,
+                        tokens,
+                        config.max_tokens
+                    );
+                }
+            }
+        }
+
+        // Lowering `max_tokens` below `THINKING_BUDGET_TOKENS` clamps in either
+        // builder order so a budgeted model never sends `budget_tokens >= max_tokens`.
+        let lowered_then_model = config()
+            .with_max_tokens(8_000)
+            .with_model("claude-haiku-4-5");
+        assert_eq!(
+            lowered_then_model.thinking,
+            Thinking::Budget { tokens: 7_999 }
+        );
+        let model_then_lowered = config()
+            .with_model("claude-haiku-4-5")
+            .with_max_tokens(8_000);
+        assert_eq!(
+            model_then_lowered.thinking,
+            Thinking::Budget { tokens: 7_999 }
+        );
     }
 }

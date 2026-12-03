@@ -22,9 +22,7 @@ use async_trait::async_trait;
 use futures_util::stream::{self, BoxStream, StreamExt};
 use serde_json::Value;
 
-use crate::config::{
-    ANTHROPIC_STREAM_IDLE_TIMEOUT, Auth, CONNECT_TIMEOUT, Effort, ProviderConfig, Thinking,
-};
+use crate::config::{Auth, CONNECT_TIMEOUT, Effort, ProviderConfig, Thinking};
 use crate::provider::{Attempt, Provider, ProviderError, StreamEvent, TurnRequest};
 use crate::retry::{classify, classify_transport, resend, send_with_retry};
 use secrecy::ExposeSecret;
@@ -96,7 +94,7 @@ impl AnthropicProvider {
     pub fn new(config: ProviderConfig) -> Self {
         let client = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(config.request_timeout.min(ANTHROPIC_STREAM_IDLE_TIMEOUT))
+            .read_timeout(config.request_timeout.min(config.stream_idle_timeout))
             .build()
             .unwrap_or_default();
         Self {

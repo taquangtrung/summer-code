@@ -159,7 +159,9 @@ const TRUNCATED_MESSAGE: &str =
 /// what happened rather than left to repeat the same round.
 const TRUNCATION_PROMPT: &str = "Your last response hit the output limit before it finished, and its reasoning was \
      discarded. Do not work the whole solution out at once: settle the next concrete step, \
-     keep the reasoning short, and take that step with a tool call.";
+     keep the reasoning short, and take that step with a tool call. If you were writing a \
+     large file, write it in parts or write a short script that generates it instead of \
+     sending the whole file in one tool call.";
 
 /// The tool that consults the advisor model, whose arguments the engine
 /// completes and whose answer it pins.
