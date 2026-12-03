@@ -6,7 +6,7 @@
     "properties": {
       "symbol": {
         "type": "string",
-        "description": "Target symbol name (e.g. 'dispatch_one', 'Engine', 'verify_code_edits')."
+        "description": "Target symbol name (e.g. 'dispatch_one', 'Engine', 'verify_language')."
       },
       "mode": {
         "type": "string",

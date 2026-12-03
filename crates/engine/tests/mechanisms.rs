@@ -37,10 +37,7 @@ const VERIFY_GATE_FEEDBACK: &str = "COMPILATION VERIFICATION GATE FAILED";
 /// edit to a file the checker never reads is a gate that cannot fire.
 const MANIFEST: &str = "[package]\nname = \"gatefix\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
 
-/// Library code that does not compile, as the turn's first edit. One line,
-/// because the scripted tool-call arguments are a JSON string and a literal
-/// newline inside one is invalid JSON: the call would fail validation before
-/// the edit ever ran, and `edited` would stay empty.
+/// Library code that does not compile, as the turn's first edit.
 const BROKEN_LIB: &str = "pub fn broken() -> u32 { true }";
 
 /// The same file, repaired.
@@ -48,6 +45,17 @@ const FIXED_LIB: &str = "pub fn broken() -> u32 { 1 }";
 
 /// Library code that compiles with a dead-code warning and nothing worse.
 const WARNING_LIB: &str = "fn unused_helper() {} pub fn used() -> u32 { 1 }";
+
+/// A broken tree that already existed before the session started.
+const PREEXISTING_BROKEN_LIB: &str =
+    "pub fn preexisting() -> u32 {\n    missing_preexisting_symbol\n}\n";
+
+/// The same broken tree with blank lines above the error (so its line number
+/// shifts) plus a new valid function.
+const SHIFTED_PREEXISTING_LIB: &str = "\n\n\npub fn preexisting() -> u32 {\n    missing_preexisting_symbol\n}\n\npub fn added() -> u32 {\n    1\n}\n";
+
+/// The pre-existing broken function plus a newly introduced compile error.
+const MIXED_BROKEN_LIB: &str = "\n\npub fn preexisting() -> u32 {\n    missing_preexisting_symbol\n}\n\npub fn introduced() -> u32 {\n    missing_new_symbol\n}\n";
 
 // ========================================================================
 // Data Structures
@@ -132,19 +140,21 @@ fn engine_with_gate(
     (engine, sink)
 }
 
-/// One turn asking to write `path` with `content` (JSON-escaped already).
-/// One turn asking to write `path` with `content` (single-line, since the
-/// scripted arguments are a JSON string) under `action`.
+/// One turn asking to write `path` with `content` under `action`.
 fn edit_turn(call: &str, action: &str, path: &str, content: &str) -> ScriptedTurn {
+    let args = serde_json::json!({
+        "path": path,
+        "action": action,
+        "content": content,
+    })
+    .to_string();
     ScriptedTurn {
         events: vec![
             StreamEvent::ToolCallStart(ToolCallStart {
                 call: CallId::new(call.into()),
                 name: "edit".into(),
             }),
-            StreamEvent::ToolCallDelta(format!(
-                r#"{{"path":"{path}","action":"{action}","content":"{content}"}}"#
-            )),
+            StreamEvent::ToolCallDelta(args),
             StreamEvent::BlockEnd,
             StreamEvent::TurnEnd(TurnEnd {
                 stop: StopReason::ToolUse,
@@ -359,5 +369,101 @@ async fn a_dead_code_warning_does_not_hold_the_turn() {
             .all(|message| !message.contains(VERIFY_GATE_FEEDBACK)),
         "a warning sent the model back: {:?}",
         sink.user_messages()
+    );
+}
+
+#[tokio::test]
+async fn a_preexisting_compile_error_does_not_fail_the_gate() {
+    // The crate already fails `cargo check` before the session edits anything.
+    // Even when the edit shifts the pre-existing error to a different line, the
+    // baseline filters it out and the turn ends normally without nagging.
+    let cwd = fixture_dir("verify-preexisting");
+    std::fs::write(cwd.join("Cargo.toml"), MANIFEST).expect("a manifest to check");
+    std::fs::create_dir_all(cwd.join("src")).expect("src dir");
+    std::fs::write(cwd.join("src/lib.rs"), PREEXISTING_BROKEN_LIB)
+        .expect("pre-existing broken lib");
+
+    let (mut engine, sink) = engine(
+        &cwd,
+        vec![
+            edit_turn(
+                "toolu_edit",
+                "overwrite",
+                "src/lib.rs",
+                SHIFTED_PREEXISTING_LIB,
+            ),
+            finish_turn(),
+        ],
+        Mechanisms::default(),
+    );
+    let summary = engine.turn("add a helper function".into()).await.unwrap();
+
+    assert_eq!(
+        summary.stop,
+        Stop::Done,
+        "a pre-existing error should not stop the turn with VerifyFailed"
+    );
+    assert!(
+        sink.user_messages()
+            .iter()
+            .all(|message| !message.contains(VERIFY_GATE_FEEDBACK)),
+        "a pre-existing error sent the gate message: {:?}",
+        sink.user_messages()
+    );
+}
+
+#[tokio::test]
+async fn a_mixed_tree_reports_only_the_new_error_and_counts_what_was_left_out() {
+    // The tree starts with one pre-existing error (`missing_preexisting_symbol`).
+    // The edit introduces a second error (`missing_new_symbol`) and shifts the
+    // first one down. The gate must report only the new error, note how many
+    // pre-existing errors were left out, and pass once the new error is fixed
+    // even though the pre-existing error is still there.
+    let cwd = fixture_dir("verify-mixed");
+    std::fs::write(cwd.join("Cargo.toml"), MANIFEST).expect("a manifest to check");
+    std::fs::create_dir_all(cwd.join("src")).expect("src dir");
+    std::fs::write(cwd.join("src/lib.rs"), PREEXISTING_BROKEN_LIB)
+        .expect("pre-existing broken lib");
+
+    let (mut engine, sink) = engine(
+        &cwd,
+        vec![
+            edit_turn("toolu_mixed", "overwrite", "src/lib.rs", MIXED_BROKEN_LIB),
+            finish_turn(),
+            edit_turn(
+                "toolu_fix_new",
+                "overwrite",
+                "src/lib.rs",
+                SHIFTED_PREEXISTING_LIB,
+            ),
+            finish_turn(),
+        ],
+        Mechanisms::default(),
+    );
+    let summary = engine.turn("add a helper function".into()).await.unwrap();
+
+    assert_eq!(summary.stop, Stop::Done);
+    let gate_messages: Vec<String> = sink
+        .user_messages()
+        .into_iter()
+        .filter(|message| message.contains(VERIFY_GATE_FEEDBACK))
+        .collect();
+    assert_eq!(
+        gate_messages.len(),
+        1,
+        "expected exactly one gate message, got: {gate_messages:?}"
+    );
+    let msg = &gate_messages[0];
+    assert!(
+        msg.contains("missing_new_symbol"),
+        "newly introduced error must be reported: {msg}"
+    );
+    assert!(
+        !msg.contains("missing_preexisting_symbol"),
+        "pre-existing error must not be reported: {msg}"
+    );
+    assert!(
+        msg.contains("1 pre-existing error was left out"),
+        "gate message must report how many pre-existing errors were left out: {msg}"
     );
 }

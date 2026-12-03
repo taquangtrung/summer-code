@@ -41,6 +41,7 @@ mod transcript;
 
 pub use builder::EngineBuilder;
 
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::io::{BufReader, Read};
 use std::path::Path;
@@ -61,7 +62,7 @@ use sandbox::{Broker, PermissionRecord, ToolCx};
 use serde_json::Value;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
-use tools::{Dispatcher, Mechanisms};
+use tools::{Dispatcher, Language, Mechanisms};
 use tracing::{info_span, instrument};
 
 use crate::accumulate::{Accumulated, RequestedCall, accumulate_turn, requested_calls};
@@ -292,6 +293,15 @@ pub struct Engine {
     /// How many times this turn has been sent back by the verify gate since it
     /// last passed. See [`MAX_VERIFY_RETRIES`].
     verify_retries: u32,
+    /// Pre-edit diagnostics per language, captured before the session's first
+    /// edit to a file of that language so the verify gate only reports errors
+    /// this session's edits introduced.
+    ///
+    /// Runtime state, like `verify_retries`, and not journaled: a resumed
+    /// session starts with an empty baseline and takes a fresh one at its next
+    /// edit, so errors left by the earlier part of the session count as
+    /// pre-existing after a resume.
+    verify_baseline: HashMap<Language, Vec<String>>,
     /// How many times this turn has been asked to continue after hitting
     /// `max_tokens`. See [`MAX_TRUNCATION_RETRIES`].
     truncation_retries: u32,
@@ -572,6 +582,7 @@ impl Engine {
         self.dispatcher.restore(state.dispatched);
         self.history = state.history;
         self.spend = state.spend;
+        self.verify_baseline.clear();
         self.record(RecordKind::Folded(Folded::new(count, head, source_session)))
             .map_err(|error| ResumeError::Record(error.to_string()))?;
         // Deliberately after the marker, so the synthetic results for the other
@@ -954,7 +965,13 @@ impl Engine {
                     if self.mechanisms.verify_gate && !self.edited.is_empty() {
                         let root = self.broker.policy().root.clone();
                         let cx = self.tool_context();
-                        if let Some(diag) = tools::verify_code_edits(&cx, &root, &self.edited).await
+                        if let Some((diag, dropped)) = tools::verify_against_baseline(
+                            &cx,
+                            &root,
+                            &self.edited,
+                            &self.verify_baseline,
+                        )
+                        .await
                             && !diag.errors.is_empty()
                         {
                             if self.verify_retries >= MAX_VERIFY_RETRIES {
@@ -971,7 +988,7 @@ impl Engine {
                             {
                                 let feedback_msg = format!(
                                     "COMPILATION VERIFICATION GATE FAILED:\n\n{}\n\nFix all compilation errors before ending turn.",
-                                    diag.format_feedback()
+                                    diag.format_feedback_with_preexisting(dropped)
                                 );
                                 self.record(RecordKind::UserMessage {
                                     text: feedback_msg.clone(),
@@ -1248,6 +1265,8 @@ impl Engine {
         let mut blocked = screen_batch(&self.hooks, &self.cwd, batch).await;
         self.screen_skills(batch, &mut blocked);
 
+        self.capture_verify_baseline(batch, &blocked).await;
+
         let cx = self.tool_context();
         let outcomes = run_batch(
             &self.dispatcher,
@@ -1475,6 +1494,51 @@ impl Engine {
             if let Some(path) = requested.args.get(EDIT_PATH_ARG).and_then(Value::as_str) {
                 *reason = self.skills.screen_edit(path);
             }
+        }
+    }
+
+    /// Snapshot pre-existing compiler diagnostics for any language this batch
+    /// is about to edit for the first time in the session.
+    ///
+    /// Runs before the batch dispatches so the snapshot reflects the tree
+    /// before this session's edits land. Only unblocked `edit` calls trigger
+    /// this; reads and shell commands do not. When `verify_gate` is off,
+    /// nothing runs so the ablation switch costs nothing.
+    async fn capture_verify_baseline(
+        &mut self,
+        batch: &[RequestedCall],
+        blocked: &[Option<String>],
+    ) {
+        if !self.mechanisms.verify_gate {
+            return;
+        }
+        let mut pending: BTreeMap<Language, Vec<String>> = BTreeMap::new();
+        for (requested, reason) in batch.iter().zip(blocked) {
+            if reason.is_some() || requested.name != EDIT_TOOL {
+                continue;
+            }
+            let Some(path) = requested.args.get(EDIT_PATH_ARG).and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(language) = tools::language_of(path) else {
+                continue;
+            };
+            if self.verify_baseline.contains_key(&language) {
+                continue;
+            }
+            pending.entry(language).or_default().push(path.to_string());
+        }
+        if pending.is_empty() {
+            return;
+        }
+        let root = self.broker.policy().root.clone();
+        let cx = self.tool_context();
+        for (language, paths) in pending {
+            let errors = tools::verify_language(&cx, &root, language, &paths)
+                .await
+                .map(|summary| summary.errors)
+                .unwrap_or_default();
+            self.verify_baseline.insert(language, errors);
         }
     }
 

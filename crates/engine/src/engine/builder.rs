@@ -13,6 +13,7 @@
 //! Interactive and headless sessions turn them on; the golden suite and
 //! `bench --replay` leave them off.
 
+use std::collections::HashMap;
 use std::io::{BufReader, Read};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -350,6 +351,7 @@ impl EngineBuilder {
             truncation_retries: 0,
             turn_openers: Vec::new(),
             verify_retries: 0,
+            verify_baseline: HashMap::new(),
         }
     }
 }

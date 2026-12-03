@@ -40,5 +40,7 @@ pub use source::{Builtin, ToolSource};
 pub use subagent::{SubagentRunner, SubagentTool};
 pub use tool::{Concurrency, Tool, ToolSpec};
 pub use vcs::{Git, Vcs};
-pub use verifier::{DiagnosticSummary, verify_code_edits};
+pub use verifier::{
+    DiagnosticSummary, Language, language_of, verify_against_baseline, verify_language,
+};
 pub use web::{SearchConfig, WebFetch, WebSearch};

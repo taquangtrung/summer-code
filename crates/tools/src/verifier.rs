@@ -32,7 +32,7 @@
 //! produces is merged, because a turn that broke the Rust and the Python halves
 //! should be told about both.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Duration;
 
@@ -63,8 +63,8 @@ const RAW_OUTPUT_CHARS: usize = 1000;
 
 /// A language a checker covers. Ordered so a turn touching several reports them
 /// the same way twice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Language {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Language {
     Go,
     Python,
     Rust,
@@ -83,6 +83,12 @@ impl DiagnosticSummary {
     /// of what was left out. The first errors are kept: in a cascade they are
     /// the cause, and the rest are its echoes.
     pub fn format_feedback(&self) -> String {
+        self.format_feedback_with_preexisting(0)
+    }
+
+    /// Like [`Self::format_feedback`], and when `dropped_preexisting` is
+    /// non-zero, notes how many pre-existing errors were left out.
+    pub fn format_feedback_with_preexisting(&self, dropped_preexisting: usize) -> String {
         let mut msg = format!(
             "Static verification command `{}` returned the following diagnostics:\n\n",
             self.command
@@ -103,8 +109,58 @@ impl DiagnosticSummary {
         if hidden > 0 {
             msg.push_str(&format!("... and {hidden} more\n"));
         }
+        if dropped_preexisting > 0 {
+            let noun = if dropped_preexisting == 1 {
+                "error was"
+            } else {
+                "errors were"
+            };
+            msg.push_str(&format!(
+                "\n({dropped_preexisting} pre-existing {noun} left out.)\n"
+            ));
+        }
         msg.push_str("\nPlease fix these errors in your next turn.");
         msg
+    }
+
+    /// Remove errors that match entries in `baseline` after stripping line and
+    /// column numbers. Each baseline entry cancels at most one matching error,
+    /// so a new duplicate of a pre-existing error is still reported.
+    ///
+    /// Returns `(remaining, dropped)` where `remaining` is `None` when every
+    /// error matched the baseline.
+    pub fn without_baseline(self, baseline: &[String]) -> (Option<Self>, usize) {
+        if baseline.is_empty() {
+            return (Some(self), 0);
+        }
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for entry in baseline {
+            *counts.entry(normalize_error(entry)).or_insert(0) += 1;
+        }
+        let mut kept = Vec::with_capacity(self.errors.len());
+        let mut dropped = 0;
+        for err in self.errors {
+            let key = normalize_error(&err);
+            if let Some(count) = counts.get_mut(&key)
+                && *count > 0
+            {
+                *count -= 1;
+                dropped += 1;
+            } else {
+                kept.push(err);
+            }
+        }
+        if kept.is_empty() {
+            (None, dropped)
+        } else {
+            (
+                Some(Self {
+                    command: self.command,
+                    errors: kept,
+                }),
+                dropped,
+            )
+        }
     }
 }
 
@@ -112,30 +168,129 @@ impl DiagnosticSummary {
 // Functions
 // ========================================================================
 
-/// Run the static checks the turn's edits call for, merged into one summary.
+/// Run the static check for a single language against `edited` paths.
 ///
-/// `edited` is the paths the turn actually wrote, as the model named them.
-/// Nothing runs for a turn that edited only files no checker covers, which is
-/// the common case for a README or a JSON fixture and is why the check is worth
-/// keying on the edits at all.
-pub async fn verify_code_edits(
+/// Used both by [`verify_against_baseline`] and by the engine when capturing
+/// a pre-edit baseline for a language the session has not edited yet.
+pub async fn verify_language(
+    cx: &ToolCx,
+    root: &Path,
+    language: Language,
+    edited: &[String],
+) -> Option<DiagnosticSummary> {
+    let files = files_of(edited, language);
+    match language {
+        Language::Go => verify_go(cx, root).await,
+        Language::Python => verify_python(cx, root, &files).await,
+        Language::Rust => verify_rust(cx, root).await,
+        Language::TypeScript => verify_typescript(cx, root).await,
+    }
+}
+
+/// Run the static checks `edited` calls for and subtract each language's
+/// pre-edit `baseline` errors before merging.
+///
+/// Returns `None` when every check passed or every error matched the baseline.
+/// Otherwise returns the merged summary of remaining errors and the total
+/// number of pre-existing errors left out.
+pub async fn verify_against_baseline(
     cx: &ToolCx,
     root: &Path,
     edited: &[String],
-) -> Option<DiagnosticSummary> {
+    baseline: &HashMap<Language, Vec<String>>,
+) -> Option<(DiagnosticSummary, usize)> {
     let mut summaries = Vec::new();
+    let mut dropped_total = 0;
     for language in languages_of(edited) {
-        let files = files_of(edited, language);
-        if let Some(summary) = match language {
-            Language::Go => verify_go(cx, root).await,
-            Language::Python => verify_python(cx, root, &files).await,
-            Language::Rust => verify_rust(cx, root).await,
-            Language::TypeScript => verify_typescript(cx, root).await,
-        } {
-            summaries.push(summary);
+        let Some(summary) = verify_language(cx, root, language, edited).await else {
+            continue;
+        };
+        let base = baseline.get(&language).map(Vec::as_slice).unwrap_or(&[]);
+        let (remaining, dropped) = summary.without_baseline(base);
+        dropped_total += dropped;
+        if let Some(remaining) = remaining {
+            summaries.push(remaining);
         }
     }
-    merge(summaries)
+    merge(summaries).map(|summary| (summary, dropped_total))
+}
+
+/// Strip line and column numbers from a diagnostic so pre-existing errors still
+/// match after edits shift their line numbers.
+///
+/// Handles `path:line:col` / `path:line` (Rust, Go, Python), `path(line,col)`
+/// (TypeScript), and `, line N` (`py_compile`) while preserving the file path
+/// and message.
+fn normalize_error(error: &str) -> String {
+    let bytes = error.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+
+    while i < len {
+        if bytes[i] == b':' {
+            let mut j = i + 1;
+            let digits_start = j;
+            while j < len && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > digits_start {
+                // Optional `:col` after `:line`.
+                let mut k = j;
+                if k < len && bytes[k] == b':' {
+                    let col_start = k + 1;
+                    let mut col_end = col_start;
+                    while col_end < len && bytes[col_end].is_ascii_digit() {
+                        col_end += 1;
+                    }
+                    if col_end > col_start {
+                        k = col_end;
+                    }
+                }
+                // Only strip when not immediately followed by an identifier char.
+                let next_is_ident =
+                    k < len && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_');
+                if !next_is_ident {
+                    i = k;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'(' {
+            let mut j = i + 1;
+            let line_start = j;
+            while j < len && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > line_start && j < len && bytes[j] == b',' {
+                j += 1;
+                let col_start = j;
+                while j < len && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > col_start && j < len && bytes[j] == b')' {
+                    i = j + 1;
+                    continue;
+                }
+            }
+        } else if bytes[i..].starts_with(b", line ") {
+            let mut j = i + b", line ".len();
+            let digits_start = j;
+            while j < len && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let next_is_ident = j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_');
+            if j > digits_start && !next_is_ident {
+                i = j;
+                continue;
+            }
+        }
+
+        let ch = error[i..].chars().next().expect("i is a char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
 }
 
 /// The languages a turn's edits touched, deduplicated and in a stable order.
@@ -144,7 +299,7 @@ fn languages_of(edited: &[String]) -> BTreeSet<Language> {
 }
 
 /// A path's language, by extension. `None` for anything no checker covers.
-fn language_of(path: &str) -> Option<Language> {
+pub fn language_of(path: &str) -> Option<Language> {
     match Path::new(path).extension()?.to_str()? {
         "go" => Some(Language::Go),
         "py" | "pyi" => Some(Language::Python),
@@ -518,6 +673,82 @@ mod tests {
             .len()
                 == 1,
             "a TS error the project's own config raised is still an error"
+        );
+    }
+
+    #[test]
+    fn test_normalize_error_strips_locations_but_keeps_path_and_message() {
+        // Rust / Go / Python `path:line:col` and `path:line`.
+        assert_eq!(
+            normalize_error("src/lib.rs:12:5: error[E0425]: cannot find value `x`"),
+            normalize_error("src/lib.rs:40:9: error[E0425]: cannot find value `x`"),
+        );
+        assert_eq!(
+            normalize_error("cmd/main.go:12: unreachable code"),
+            normalize_error("cmd/main.go:99: unreachable code"),
+        );
+        // TypeScript `path(line,col)`.
+        assert_eq!(
+            normalize_error("web/app.ts(12,5): error TS2304: Cannot find name 'x'."),
+            normalize_error("web/app.ts(88,14): error TS2304: Cannot find name 'x'."),
+        );
+        // Python `py_compile` `, line N`.
+        assert_eq!(
+            normalize_error("Sorry: IndentationError: unexpected indent (a.py, line 4)"),
+            normalize_error("Sorry: IndentationError: unexpected indent (a.py, line 17)"),
+        );
+        // Different path does not match.
+        assert_ne!(
+            normalize_error("src/a.rs:12:5: error[E0425]: cannot find value `x`"),
+            normalize_error("src/b.rs:12:5: error[E0425]: cannot find value `x`"),
+        );
+        // Different message does not match.
+        assert_ne!(
+            normalize_error("src/a.rs:12:5: error[E0425]: cannot find value `x`"),
+            normalize_error("src/a.rs:12:5: error[E0425]: cannot find value `y`"),
+        );
+    }
+
+    #[test]
+    fn test_without_baseline_drops_matching_errors_and_counts_them() {
+        let baseline = vec![
+            "src/old.rs:3:5: error[E0425]: cannot find value `a`".to_string(),
+            "src/old.rs:8:5: error[E0425]: cannot find value `b`".to_string(),
+        ];
+
+        // Shifted lines match and leave nothing behind.
+        let all_old = DiagnosticSummary {
+            command: "cargo check".to_string(),
+            errors: vec![
+                "src/old.rs:15:5: error[E0425]: cannot find value `a`".to_string(),
+                "src/old.rs:20:5: error[E0425]: cannot find value `b`".to_string(),
+            ],
+        };
+        let (remaining, dropped) = all_old.without_baseline(&baseline);
+        assert!(remaining.is_none());
+        assert_eq!(dropped, 2);
+
+        // Mix of pre-existing and newly introduced errors keeps only the new one.
+        let mixed = DiagnosticSummary {
+            command: "cargo check".to_string(),
+            errors: vec![
+                "src/old.rs:15:5: error[E0425]: cannot find value `a`".to_string(),
+                "src/new.rs:4:1: error[E0425]: cannot find value `fresh`".to_string(),
+            ],
+        };
+        let (remaining, dropped) = mixed.without_baseline(&baseline);
+        let remaining = remaining.expect("the new error remains");
+        assert_eq!(dropped, 1);
+        assert_eq!(
+            remaining.errors,
+            vec!["src/new.rs:4:1: error[E0425]: cannot find value `fresh`"]
+        );
+        let feedback = remaining.format_feedback_with_preexisting(dropped);
+        assert!(feedback.contains("fresh"), "{feedback}");
+        assert!(!feedback.contains("`a`"), "{feedback}");
+        assert!(
+            feedback.contains("1 pre-existing error was left out"),
+            "{feedback}"
         );
     }
 
