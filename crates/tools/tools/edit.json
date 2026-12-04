@@ -10,7 +10,7 @@
       },
       "action": {
         "type": "string",
-        "description": "Edit action: 'str_replace' (default, replaces exact old_string with new_string), 'create' (create new file), or 'overwrite' (full rewrite)."
+        "description": "Edit action: 'str_replace' (default, replaces exact old_string with new_string; 'create' when only content is given), 'create' (create new file), or 'overwrite' (full rewrite)."
       },
       "old_string": {
         "type": "string",

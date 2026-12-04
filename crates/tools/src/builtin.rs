@@ -454,10 +454,17 @@ impl Edit {
         // the most destructive one available, and a truncated argument stream is
         // exactly the shape that produces it. The anchored edit is the safe
         // default, and asking for a whole-file rewrite now costs one word.
-        let action = args
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("str_replace");
+        //
+        // Content with no `old_string` is read as `create`, which refuses a
+        // file that exists, so it is no more destructive than the anchored
+        // edit. Reading it as `str_replace` threw the content away: a GLM run
+        // spent 40k output tokens on a new file sent without `action`, got
+        // "expected `old_string`", and timed out before it could resend it.
+        let action = match args.get("action").and_then(Value::as_str) {
+            Some(action) => action,
+            None if args.get("content").is_some() && args.get("old_string").is_none() => "create",
+            None => "str_replace",
+        };
 
         let full = resolve(&cx.cwd, Path::new(path));
 
@@ -1104,6 +1111,25 @@ mod tests {
             std::fs::read_to_string(&path).expect("read"),
             "original\n",
             "the file was rewritten by a call that never asked for a rewrite"
+        );
+    }
+
+    #[tokio::test]
+    async fn content_without_an_action_creates_a_new_file() {
+        // A GLM run lost a 40k-token file this way: sent without `action`, it
+        // was read as `str_replace` and refused for want of `old_string`.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outcome = Edit::new()
+            .edit(
+                json!({"path": "vm.js", "content": "run();\n"}),
+                &cx_at(dir.path()),
+            )
+            .await;
+
+        assert!(matches!(outcome, Outcome::Ok { .. }), "{outcome:?}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("vm.js")).expect("read"),
+            "run();\n"
         );
     }
 
