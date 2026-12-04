@@ -147,6 +147,21 @@ impl Tool for GlobTool {
 // Functions
 // ========================================================================
 
+/// Files anywhere under the working directory whose name is `name`, newest
+/// first, as paths relative to it: where a `read` of a guessed path that does
+/// not exist probably meant to go.
+pub(crate) async fn files_named(cx: &ToolCx, name: &str) -> Vec<PathBuf> {
+    let Ok(glob) = GlobBuilder::new(&format!("**/{}", globset::escape(name)))
+        .literal_separator(true)
+        .build()
+    else {
+        return Vec::new();
+    };
+    let mut found = BTreeSet::new();
+    walk(cx, &cx.cwd, &cx.cwd, &glob.compile_matcher(), &mut found, 0).await;
+    found.into_iter().map(|entry| entry.path).collect()
+}
+
 /// Walk `dir`, collecting files whose path relative to `base` matches.
 ///
 /// Recursion stops at [`MAX_DEPTH`] and once [`MAX_MATCHES`] is exceeded. The

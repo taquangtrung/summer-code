@@ -6,6 +6,7 @@
 //! `grep`/`shell` spawn through `broker.exec`, so nothing here names `std::fs`
 //! or `std::process` directly.
 
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -16,6 +17,7 @@ use sandbox::{OpenError, ToolCx, resolve};
 use serde_json::Value;
 
 use crate::command::{authorize, run_command};
+use crate::glob_tool::files_named;
 use crate::jobs::Jobs;
 use crate::shell::ShellSpec;
 use query::outline;
@@ -102,6 +104,9 @@ const GREP_MAX_COLUMNS: u32 = 300;
 
 /// The most context lines `grep` shows around a match.
 const GREP_MAX_CONTEXT: u64 = 10;
+
+/// The most same-named files a `read` of a missing path suggests instead.
+const READ_MAX_SUGGESTIONS: usize = 5;
 
 /// The search program `grep` prefers, for its speed and `.gitignore` support.
 const RIPGREP_PROGRAM: &str = "rg";
@@ -403,6 +408,9 @@ impl Tool for Read {
             },
             Err(OpenError::Denied(denied)) => Outcome::Denied {
                 reason: denied.reason,
+            },
+            Err(OpenError::Io(error)) if error.kind() == ErrorKind::NotFound => Outcome::Err {
+                message: format!("{path}: {error}{}", same_named(cx, &full).await),
             },
             Err(OpenError::Io(error)) => Outcome::Err {
                 message: format!("{path}: {error}"),
@@ -978,6 +986,33 @@ async fn authorize_search(cx: &ToolCx, path: &str) -> Result<(), Outcome> {
     }
 }
 
+/// Files elsewhere in the tree with the same name as the missing `full`, as a
+/// suffix for the "not found" error, or empty when there are none.
+///
+/// GLM journals showed a guessed path costing a turn each, such as
+/// `doomgeneric/Makefile` for `doomgeneric/doomgeneric/Makefile`; naming the
+/// candidates turns the next call into the right read instead of a search.
+async fn same_named(cx: &ToolCx, full: &Path) -> String {
+    // A session rooted at `/` would walk the whole filesystem, `/proc` with it,
+    // on every miss; there a guessed path just gets the plain error.
+    if cx.cwd.parent().is_none() {
+        return String::new();
+    }
+    let Some(name) = full.file_name().and_then(|name| name.to_str()) else {
+        return String::new();
+    };
+    let candidates = files_named(cx, name).await;
+    if candidates.is_empty() {
+        return String::new();
+    }
+    let listing: Vec<String> = candidates
+        .iter()
+        .take(READ_MAX_SUGGESTIONS)
+        .map(|path| path.display().to_string())
+        .collect();
+    format!(". Files with that name: {}", listing.join(", "))
+}
+
 /// Whether [`RIPGREP_PROGRAM`] is on `PATH`, looked up once per process.
 ///
 /// A lookup of the harness's own environment rather than agent-driven I/O: the
@@ -1474,6 +1509,28 @@ mod tests {
         assert!(
             !diff.contains("[-let"),
             "the unchanged prefix must not fall inside a delete marker: {diff}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_path_names_files_with_the_same_name() {
+        // GLM spent a turn per guessed path, such as `app/Makefile` for a file
+        // one directory deeper, then a second turn searching for it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("app/app")).expect("mkdir");
+        std::fs::write(dir.path().join("app/app/Makefile"), "all:\n").expect("write");
+        let cx = cx_at(dir.path());
+
+        let outcome = Read::new().call(json!({"path": "app/Makefile"}), &cx).await;
+        assert!(
+            matches!(&outcome, Outcome::Err { message } if message.contains("app/app/Makefile")),
+            "{outcome:?}"
+        );
+
+        let unrelated = Read::new().call(json!({"path": "README"}), &cx).await;
+        assert!(
+            matches!(&unrelated, Outcome::Err { message } if !message.contains("Files with that name")),
+            "{unrelated:?}"
         );
     }
 
