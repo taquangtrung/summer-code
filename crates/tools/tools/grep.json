@@ -1,6 +1,6 @@
 {
   "name": "grep",
-  "description": "Search the working tree for a regex with ripgrep (respects .gitignore). Results are file:line:text; lines longer than 300 characters are cut.",
+  "description": "Search the working tree for a regex with ripgrep (respects .gitignore), or with grep where ripgrep is missing. Results are file:line:text; lines longer than 300 characters are cut.",
   "input_schema": {
     "type": "object",
     "properties": {

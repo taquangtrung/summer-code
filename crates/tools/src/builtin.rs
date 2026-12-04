@@ -7,7 +7,7 @@
 //! or `std::process` directly.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -103,6 +103,12 @@ const GREP_MAX_COLUMNS: u32 = 300;
 /// The most context lines `grep` shows around a match.
 const GREP_MAX_CONTEXT: u64 = 10;
 
+/// The search program `grep` prefers, for its speed and `.gitignore` support.
+const RIPGREP_PROGRAM: &str = "rg";
+
+/// The search program `grep` falls back to where [`RIPGREP_PROGRAM`] is missing.
+const GREP_PROGRAM: &str = "grep";
+
 /// Unchanged lines [`hunk_diff`] keeps around each change: `diff -u`'s default,
 /// enough to place an edit in its function without reprinting the file.
 const HUNK_CONTEXT_LINES: usize = 3;
@@ -125,9 +131,19 @@ pub struct Edit {
     spec: ToolSpec,
 }
 
-/// Search the working tree with ripgrep.
+/// Search the working tree with ripgrep, or with `grep` where `rg` is missing.
 pub struct Grep {
     spec: ToolSpec,
+}
+
+/// One `grep` call's arguments, rendered for whichever search program runs.
+struct GrepQuery<'a> {
+    context: Option<u64>,
+    files_only: bool,
+    glob: Option<&'a str>,
+    ignore_case: bool,
+    path: &'a str,
+    pattern: &'a str,
 }
 
 /// Run a shell command line.
@@ -654,42 +670,100 @@ impl Tool for Grep {
         let Some(pattern) = args.get("pattern").and_then(Value::as_str) else {
             return missing("pattern");
         };
-        // `-e`, not positional: a pattern that begins with `-` is parsed as an
-        // `rg` flag otherwise, so searching for `--foo` fails as a usage error
-        // and the model reads the empty result as "no matches".
-        let mut rg_args = vec![
-            "--line-number".to_string(),
-            format!("--max-columns={GREP_MAX_COLUMNS}"),
-            "--max-columns-preview".into(),
-        ];
-        if args.get("ignore_case").and_then(Value::as_bool) == Some(true) {
-            rg_args.push("--ignore-case".into());
-        }
-        if args.get("files_only").and_then(Value::as_bool) == Some(true) {
-            rg_args.push("--files-with-matches".into());
-        }
-        if let Some(context) = args.get("context").and_then(Value::as_u64) {
-            rg_args.push("--context".into());
-            rg_args.push(context.min(GREP_MAX_CONTEXT).to_string());
-        }
-        rg_args.push("-e".into());
-        rg_args.push(pattern.to_string());
-        if let Some(glob) = args.get("glob").and_then(Value::as_str) {
-            rg_args.push("--glob".into());
-            rg_args.push(glob.to_string());
-        }
-        // After `--`, so a path that begins with `-` is a path.
-        rg_args.push("--".into());
-        match args.get("path").and_then(Value::as_str) {
+        let path = match args.get("path").and_then(Value::as_str) {
             Some(path) => {
                 if let Err(outcome) = authorize_search(cx, path).await {
                     return outcome;
                 }
-                rg_args.push(path.to_string());
+                path
             }
-            None => rg_args.push(".".into()),
+            None => ".",
+        };
+        let query = GrepQuery {
+            context: args
+                .get("context")
+                .and_then(Value::as_u64)
+                .map(|context| context.min(GREP_MAX_CONTEXT)),
+            files_only: args.get("files_only").and_then(Value::as_bool) == Some(true),
+            glob: args.get("glob").and_then(Value::as_str),
+            ignore_case: args.get("ignore_case").and_then(Value::as_bool) == Some(true),
+            path,
+            pattern,
+        };
+        // Benchmark containers rarely ship `rg`, and every call there failed
+        // with "rg: No such file or directory", costing GLM a turn each.
+        if ripgrep_installed() {
+            run_command(cx, RIPGREP_PROGRAM, &query.rg_args()).await
+        } else {
+            run_command(cx, GREP_PROGRAM, &query.grep_args()).await
         }
-        run_command(cx, "rg", &rg_args).await
+    }
+}
+
+impl GrepQuery<'_> {
+    /// The query as `rg` arguments.
+    fn rg_args(&self) -> Vec<String> {
+        let mut args = vec![
+            "--line-number".to_string(),
+            format!("--max-columns={GREP_MAX_COLUMNS}"),
+            "--max-columns-preview".into(),
+        ];
+        if self.ignore_case {
+            args.push("--ignore-case".into());
+        }
+        if self.files_only {
+            args.push("--files-with-matches".into());
+        }
+        if let Some(context) = self.context {
+            args.push("--context".into());
+            args.push(context.to_string());
+        }
+        if let Some(glob) = self.glob {
+            args.push("--glob".into());
+            args.push(glob.to_string());
+        }
+        self.push_pattern_and_path(&mut args);
+        args
+    }
+
+    /// The query as POSIX-ish `grep` arguments, the fallback where `rg` is
+    /// missing. Extended regex is the nearest `grep` gets to `rg`'s syntax,
+    /// and `--include` matches a file name only, not a path glob. Without
+    /// `.gitignore` support, skipping `.git` is what keeps the output usable.
+    fn grep_args(&self) -> Vec<String> {
+        let mut args = vec![
+            "--recursive".to_string(),
+            "--line-number".into(),
+            "--extended-regexp".into(),
+            "--binary-files=without-match".into(),
+            "--exclude-dir=.git".into(),
+        ];
+        if self.ignore_case {
+            args.push("--ignore-case".into());
+        }
+        if self.files_only {
+            args.push("--files-with-matches".into());
+        }
+        if let Some(context) = self.context {
+            args.push(format!("--context={context}"));
+        }
+        if let Some(glob) = self.glob {
+            args.push(format!("--include={glob}"));
+        }
+        self.push_pattern_and_path(&mut args);
+        args
+    }
+
+    /// The pattern and the path, last, in the form both programs share.
+    fn push_pattern_and_path(&self, args: &mut Vec<String>) {
+        // `-e`, not positional: a pattern that begins with `-` is parsed as a
+        // flag otherwise, so searching for `--foo` fails as a usage error and
+        // the model reads the empty result as "no matches".
+        args.push("-e".into());
+        args.push(self.pattern.to_string());
+        // After `--`, so a path that begins with `-` is a path.
+        args.push("--".into());
+        args.push(self.path.to_string());
     }
 }
 
@@ -902,6 +976,22 @@ async fn authorize_search(cx: &ToolCx, path: &str) -> Result<(), Outcome> {
         Err(OpenError::Io(_)) => cx.broker.read(&full).await.map(|_| ()).map_err(denied),
         Err(error) => Err(denied(error)),
     }
+}
+
+/// Whether [`RIPGREP_PROGRAM`] is on `PATH`, looked up once per process.
+///
+/// A lookup of the harness's own environment rather than agent-driven I/O: the
+/// search itself still spawns through the broker.
+fn ripgrep_installed() -> bool {
+    static INSTALLED: OnceLock<bool> = OnceLock::new();
+    *INSTALLED.get_or_init(|| {
+        std::env::var_os("PATH").is_some_and(|path| {
+            std::env::split_paths(&path).any(|dir| {
+                let candidate = dir.join(RIPGREP_PROGRAM);
+                candidate.is_file() || candidate.with_extension("exe").is_file()
+            })
+        })
+    })
 }
 
 /// Where `needle` occurs in `haystack` once both are normalized, as byte
@@ -1131,6 +1221,31 @@ mod tests {
             std::fs::read_to_string(dir.path().join("vm.js")).expect("read"),
             "run();\n"
         );
+    }
+
+    #[tokio::test]
+    async fn the_grep_fallback_finds_a_match_with_its_options() {
+        // The fallback runs where `rg` is missing, so a flag `grep` rejects
+        // would fail every search there and nowhere a developer looks.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.rs"), "fn main() {}\n--flag\n").expect("write");
+        std::fs::write(dir.path().join("b.txt"), "--flag\n").expect("write");
+        let query = GrepQuery {
+            context: Some(1),
+            files_only: false,
+            glob: Some("*.rs"),
+            ignore_case: true,
+            path: ".",
+            pattern: "--FLAG",
+        };
+
+        let outcome = run_command(&cx_at(dir.path()), GREP_PROGRAM, &query.grep_args()).await;
+
+        let Outcome::Ok { content } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(content.contains("a.rs:2:--flag"), "{content}");
+        assert!(!content.contains("b.txt"), "{content}");
     }
 
     #[test]
